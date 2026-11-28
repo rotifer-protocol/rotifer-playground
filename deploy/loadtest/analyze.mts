@@ -225,11 +225,16 @@ export function analyze(r: Records, note: string | null = null): Report {
     }
     const sl = slope(mem);
     if (sl !== null) maxSlope = Math.max(maxSlope ?? -Infinity, sl);
-    for (let i = 1; i < ok.length; i++) {
-      const a = cpuSeconds(ok[i - 1].cpuSeconds);
-      const b = cpuSeconds(ok[i].cpuSeconds);
-      const dt = (ok[i].t - ok[i - 1].t) / 1000;
-      if (a !== null && b !== null && dt > 0) cpuPercents.push(((b - a) / dt) * 100);
+    // ps counts CPU time in whole seconds: over one sampling interval of a
+    // few seconds that is 0 or 20 %+, far coarser than the 2 % budget. So
+    // take each node's CPU over its whole run, first to last answered sample.
+    const timed = ok.filter((s) => cpuSeconds(s.cpuSeconds) !== null);
+    if (timed.length >= 2) {
+      const first = timed[0];
+      const last = timed[timed.length - 1];
+      const dt = (last.t - first.t) / 1000;
+      const used = (cpuSeconds(last.cpuSeconds) as number) - (cpuSeconds(first.cpuSeconds) as number);
+      if (dt > 0) cpuPercents.push((used / dt) * 100);
     }
   }
 
@@ -349,7 +354,7 @@ export function markdown(rep: Report): string {
     `Samples with a full /received buffer (${RECEIVED_BUFFER}; arrivals may have been lost between samples): ${b.bufferFullSamples}.`,
     `Clock offsets against the orchestrator (ms): ${Object.keys(rep.clocks).length ? Object.entries(rep.clocks).map(([m, o]) => `${m} ${o}`).join(", ") : "none recorded"}.`,
     "",
-    "Bandwidth is each machine's network bytes shared by its nodes; CPU is per-interval process time, not split into idle and busy.",
+    "Bandwidth is each machine's network bytes shared by its nodes; CPU is each node's process time over its whole run (ps counts whole seconds), not split into idle and busy; memory is the RSS of each node's daemon process (Node.js and the native node together).",
     "",
   ];
   return lines.join("\n");

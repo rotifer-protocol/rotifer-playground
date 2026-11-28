@@ -102,12 +102,22 @@ describe("loadtest analyze", () => {
       bufferFullSamples: 0,
     });
     expect(rep.memory).toMatchObject({ maxMB: 30, maxSlopeMBPerHour: 5, pass: true });
-    // CPU intervals 0.083 % and 1 % (m2#1 has one ok sample): median rank 1 = 0.08.
+    // CPU over each node's run: 0.083 % and 1 % (m2#1 has one ok sample): median rank 1 = 0.08.
     expect(rep.cpu).toMatchObject({ medianPercent: 0.08, maxPercent: 1, pass: true });
     expect(rep.bandwidth).toMatchObject({ medianKBps: 10, maxKBps: 10, pass: false });
     expect(rep.connections).toMatchObject({ max: 110, pass: false });
     expect(rep.search).toMatchObject({ count: 3, found: 2, successRate: 0.6667, p50Ms: 500, pass: true });
     expect(rep.crashes).toEqual({ nodesDown: ["m2#1"], failedSamples: 1 });
+  });
+
+  it("takes CPU over each node's whole run, since ps counts whole seconds", () => {
+    // One node sampled every 5 s; ps says 0,0,0,1,1,1,2 s. Per interval that
+    // is 0 or 20 % (median 0); over the 30 s it is 2 / 30 = 6.67 %.
+    const r = records();
+    r.status = [0, 0, 0, 1, 1, 1, 2].map((cpu, i) => ({
+      machine: "m1", node: 1, t: i * 5_000, ok: true, rssKb: 10_240, cpuSeconds: cpu, connections: { inbound: 1, outbound: 1 },
+    }));
+    expect(analyze(r).cpu).toMatchObject({ medianPercent: 6.67, maxPercent: 6.67 });
   });
 
   it("does not expect an announcement at a node that was not up when it was published", () => {

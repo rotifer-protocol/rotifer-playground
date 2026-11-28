@@ -42,6 +42,10 @@ pub struct ReceivedGeneAnnouncement {
     pub publisher: String,
     /// Same as `publisher`; kept for callers written against the pre-v1 shape.
     pub source: Option<String>,
+    /// When this node received it (Unix ms, this machine's clock): the first
+    /// arrival of the announcement shown (T-252). Read-only, for this node's
+    /// control API (`/received`); not on the wire.
+    pub received_at_ms: f64,
 }
 
 /// One publisher's copy of a gene found by a network search.
@@ -328,9 +332,9 @@ impl P2pNode {
     #[napi]
     pub fn received_announcements(&self) -> Vec<ReceivedGeneAnnouncement> {
         self.inner
-            .received_announcements()
+            .received_announcements_with_arrival()
             .into_iter()
-            .map(|(a, publisher)| ReceivedGeneAnnouncement {
+            .map(|(a, publisher, received_at_ms)| ReceivedGeneAnnouncement {
                 gene_id: a.gene_id,
                 name: a.name,
                 domain: a.domain,
@@ -339,6 +343,7 @@ impl P2pNode {
                 ir_spec: a.ir_spec,
                 source: Some(publisher.clone()),
                 publisher,
+                received_at_ms: received_at_ms as f64,
             })
             .collect()
     }

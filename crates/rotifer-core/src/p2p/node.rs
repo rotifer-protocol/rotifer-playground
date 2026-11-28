@@ -1302,6 +1302,14 @@ impl Node {
     /// newest: a content ID can have many publishers, and each one's latest
     /// announcement replaces its earlier ones, never another publisher's.
     pub fn received_announcements(&self) -> Vec<(super::GeneAnnouncement, String)> {
+        self.received_announcements_with_arrival().into_iter().map(|(a, p, _)| (a, p)).collect()
+    }
+
+    /// As [`Self::received_announcements`], each with the wall-clock time
+    /// (Unix ms) this node received it: the earliest arrival of the
+    /// announcement kept. Read-only, for this node's control API; not on the
+    /// wire. Only what is still in the 1024-message buffer is there.
+    pub fn received_announcements_with_arrival(&self) -> Vec<(super::GeneAnnouncement, String, u64)> {
         // Messages were validated on arrival; re-validate against the time
         // they arrived at so a long-running node keeps showing them.
         latest_announcements(&self.received_messages())
@@ -3359,7 +3367,10 @@ async fn run_event_loop(
                     pending_providers.insert(id, (resp, HashSet::new()));
                 }
                 Some(Command::Search { query, now_ms, deadline, resp }) => {
-                    let mut heard = received.lock().map(|m| latest_announcements(&m)).unwrap_or_default();
+                    let mut heard: Vec<(super::GeneAnnouncement, String)> = received
+                        .lock()
+                        .map(|m| latest_announcements(&m).into_iter().map(|(a, p, _)| (a, p)).collect())
+                        .unwrap_or_default();
                     heard.retain(|(a, _)| discover::is_fresh(a, now_ms));
                     match query {
                         SearchQuery::Keyword(words) => {
@@ -3920,18 +3931,21 @@ fn with_accounts(merged: Vec<(super::GeneAnnouncement, String, HitSource)>, hear
 
 /// One entry per `(gene_id, publisher)`, the newest, from gossip messages
 /// validated again against the time they arrived.
-fn latest_announcements(messages: &[ReceivedMessage]) -> Vec<(super::GeneAnnouncement, String)> {
+fn latest_announcements(messages: &[ReceivedMessage]) -> Vec<(super::GeneAnnouncement, String, u64)> {
     use super::messages::{ANNOUNCEMENTS_TOPIC, Verdict, validate_gossip};
-    let mut latest: Vec<(super::GeneAnnouncement, String)> = Vec::new();
+    let mut latest: Vec<(super::GeneAnnouncement, String, u64)> = Vec::new();
     for m in messages {
         let (true, Some(source)) = (m.topic == ANNOUNCEMENTS_TOPIC, m.source.clone()) else { continue };
         let Verdict::Accept(ann) = validate_gossip(&m.data, Some(&source), m.received_at_ms) else {
             continue;
         };
-        match latest.iter_mut().find(|(a, s)| a.gene_id == ann.gene_id && *s == source) {
-            Some(slot) if slot.0.timestamp_ms <= ann.timestamp_ms => slot.0 = ann,
+        match latest.iter_mut().find(|(a, s, _)| a.gene_id == ann.gene_id && *s == source) {
+            // A newer announcement brings its own arrival time; the same one
+            // again keeps the first arrival.
+            Some(slot) if slot.0.timestamp_ms < ann.timestamp_ms => *slot = (ann, source, m.received_at_ms),
+            Some(slot) if slot.0.timestamp_ms == ann.timestamp_ms => slot.0 = ann,
             Some(_) => {}
-            None => latest.push((ann, source)),
+            None => latest.push((ann, source, m.received_at_ms)),
         }
     }
     latest
@@ -4691,6 +4705,47 @@ mod tests {
         assert_eq!(buf.len(), 4);
         assert_eq!(buf.first().unwrap().data, vec![6], "oldest entries are evicted first");
         assert_eq!(buf.last().unwrap().data, vec![9]);
+    }
+
+    /// T-252: each kept announcement carries when it arrived. A newer one
+    /// from the same publisher replaces it with its own arrival time; the
+    /// same announcement arriving again keeps the first; another publisher's
+    /// copy of the gene has its own.
+    #[test]
+    fn latest_announcements_keep_the_arrival_time_of_what_they_show() {
+        use super::super::messages::{ANNOUNCEMENTS_TOPIC, encode_announcement};
+        const T: u64 = 1_760_000_000_000;
+        let ann = |ts: u64, version: &str| super::super::GeneAnnouncement {
+            gene_id: format!("v2:{}", "ab".repeat(32)),
+            name: "math.sort".into(),
+            domain: "math".into(),
+            fidelity: "Native".into(),
+            ir_spec: "0.2.0".into(),
+            version: version.into(),
+            timestamp_ms: ts,
+        };
+        let msg = |a: &super::super::GeneAnnouncement, source: &str, at: u64| ReceivedMessage {
+            topic: ANNOUNCEMENTS_TOPIC.into(),
+            data: encode_announcement(a),
+            source: Some(source.into()),
+            received_at_ms: at,
+            via: String::new(),
+            via_mesh: false,
+        };
+        let first = ann(T, "1.0.0");
+        let newer = ann(T + 5_000, "1.0.1");
+        let messages = vec![
+            msg(&first, "12D3KooWpublisherA", T + 40),
+            msg(&first, "12D3KooWpublisherA", T + 900),
+            msg(&first, "12D3KooWpublisherB", T + 70),
+            msg(&newer, "12D3KooWpublisherB", T + 5_030),
+        ];
+        let got = latest_announcements(&messages);
+        let a: Vec<_> = got.iter().filter(|(_, p, _)| p == "12D3KooWpublisherA").collect();
+        let b: Vec<_> = got.iter().filter(|(_, p, _)| p == "12D3KooWpublisherB").collect();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!((a[0].0.version.as_str(), a[0].2), ("1.0.0", T + 40), "the same announcement again keeps the first arrival");
+        assert_eq!((b[0].0.version.as_str(), b[0].2), ("1.0.1", T + 5_030), "a newer one brings its own arrival");
     }
 
     // -----------------------------------------------------------------

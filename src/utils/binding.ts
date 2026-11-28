@@ -154,6 +154,12 @@ export interface ReceivedAnnouncement {
   /** GossipSub-authenticated publisher PeerId. */
   publisher: string;
   source?: string;
+  /**
+   * When this node received it (Unix ms, this machine's clock): the first
+   * arrival of the announcement shown. Control-API only, not on the wire;
+   * absent from addons older than T-252.
+   */
+  receivedAtMs?: number;
 }
 
 /** One publisher's copy of a gene found by a network search (mirrors Rust). */

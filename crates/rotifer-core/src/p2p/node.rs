@@ -5774,7 +5774,18 @@ mod tests {
     }
 
     /// Test 7: a circuit is cut once `max_circuit_bytes` crossed it (here
-    /// 4 KiB; Identify, Kademlia and GossipSub start-up alone exceed it).
+    /// 4 KiB).
+    ///
+    /// The traffic must stay on the circuit (T-253). On loopback, hole
+    /// punching can replace the circuit with a direct connection within
+    /// milliseconds, and GossipSub then sends on either connection (one queue
+    /// per peer), so start-up traffic alone sometimes stopped short of 4 KiB
+    /// on the circuit and it was never cut (main run 45919613412). Here no
+    /// direct connection can form: `behind` takes one inbound connection, the
+    /// circuit, and the dialer takes none. Then the dialer publishes 8 KiB
+    /// messages, which cannot cross a 4 KiB circuit whole. At most 8 of them
+    /// (64 KiB with start-up traffic), well under the 128 KiB default, so a
+    /// relay that ignored the 4 KiB setting would not cut this circuit either.
     #[test]
     #[cfg_attr(not(feature = "p2p-integration"), ignore = "integration: relay server on real loopback nodes")]
     fn relay_server_cuts_a_circuit_at_its_byte_limit() {
@@ -5783,20 +5794,55 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let limits = RelayServerLimits { max_circuit_bytes: 4 * 1024, ..RelayServerLimits::default() };
         let relay = relay_node(&dir, "relay", Some(limits), true);
-        let behind = relay_client(&dir, "behind", &relay.addr);
+        let mut behind = test_node(
+            &dir,
+            "behind",
+            NetworkConfig { relays: vec![relay.addr.clone()], max_inbound_connections: 1, ..cfg(0) },
+        );
+        behind.start().expect("start");
         behind.subscribe(ANNOUNCEMENTS_TOPIC).expect("subscribe");
         assert!(wait_until(15, || reserved(&behind, &relay)));
-        let circuit = format!("{}/p2p-circuit/p2p/{}", relay.addr, behind.local_peer_id().0);
-        let mut dialer = test_node(&dir, "dialer", NetworkConfig { bootstrap_peers: vec![circuit], ..cfg(0) });
+        let behind_id = behind.local_peer_id().0;
+        let circuit = format!("{}/p2p-circuit/p2p/{behind_id}", relay.addr);
+        let mut dialer =
+            test_node(&dir, "dialer", NetworkConfig { bootstrap_peers: vec![circuit], ..cfg(0) }).with_max_established_incoming(0);
         dialer.start().expect("start");
         dialer.subscribe(ANNOUNCEMENTS_TOPIC).expect("subscribe");
         assert!(
-            wait_until(15, || relay.node.relay_server_stats().circuits_closed_over_bytes >= 1),
-            "the circuit must be cut at 4 KiB (stats: {:?})",
+            wait_until(15, || dialer.identified_peers().contains(&behind_id)),
+            "precondition: the dialer reaches and identifies `behind` through the relay (stats: {:?})",
             relay.node.relay_server_stats()
+        );
+        let payload = vec![0u8; 8 * 1024];
+        let mut polls = 0u32;
+        let mut published = 0u32;
+        let cut = wait_until(15, || {
+            if relay.node.relay_server_stats().circuits_closed_over_bytes >= 1 {
+                return true;
+            }
+            // One message a second: GossipSub drops a publish made before it
+            // has seen `behind` subscribe, so the first may go nowhere.
+            if polls % 10 == 0 && published < 8 {
+                let _ = dialer.publish(ANNOUNCEMENTS_TOPIC, &payload);
+                published += 1;
+            }
+            polls += 1;
+            false
+        });
+        assert!(
+            cut,
+            "the circuit must be cut at 4 KiB after {published} messages of 8 KiB (stats: {:?}, behind: {:?}, dialer: {:?})",
+            relay.node.relay_server_stats(),
+            behind.nat_traversal(),
+            dialer.nat_traversal()
         );
         let s = relay.node.relay_server_stats();
         assert!(s.circuits_accepted >= 1, "{s:?}");
+        assert_eq!(
+            behind.nat_traversal().hole_punch_succeeded + dialer.nat_traversal().hole_punch_succeeded,
+            0,
+            "precondition: no direct connection took the traffic off the circuit"
+        );
     }
 
     /// Test 9 (review R1): with 128 handshake slots, 20 half-open

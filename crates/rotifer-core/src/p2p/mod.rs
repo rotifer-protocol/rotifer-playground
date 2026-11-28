@@ -200,10 +200,13 @@ impl Default for NetworkConfig {
             // its open advisories). Dial failures are best-effort and silent, so
             // it looked like bootstrapping while nothing connected.
             //
-            // Official bootstrap infrastructure is not deployed yet. Until it
-            // is, pass peers explicitly (`rotifer network start -b <multiaddr>`)
-            // and prefer `/ip4/` addresses; adding a `/dns4/` default again also
-            // means re-enabling DNS in the transport.
+            // The official public nodes are online; their addresses are
+            // published only on rotifer.dev, on the CLI `network` docs page
+            // (https://rotifer.dev/docs/cli/network/), not here (ADR-313 R1).
+            // This default list stays empty until milestone B5. Pass peers
+            // explicitly (`rotifer network start -b <multiaddr>`) and prefer
+            // `/ip4/` addresses; adding a `/dns4/` default again also means
+            // re-enabling DNS in the transport.
             bootstrap_peers: Vec::new(),
             enabled: false,
             mdns_enabled: default_mdns_enabled(),

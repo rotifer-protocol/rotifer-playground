@@ -8,11 +8,12 @@
  * announcing and the moment A was seen to have it (both on this machine's
  * clock, the one the node stamps with).
  *
- * The daemons need a native addon with a P2P node and v2 gene IDs. An addon
- * older than T-252 returns no `receivedAtMs`: the test is then skipped and
- * says so, unless ROTIFER_REQUIRE_NATIVE_P2P=1 or
- * ROTIFER_REQUIRE_NATIVE_MEMORY=1 (set by CI's "freshly built napi" step),
- * which makes it fail instead. `ROTIFER_E2E_CLI` points it at another CLI
+ * The daemons need a native addon with a P2P node and v2 gene IDs, built
+ * from T-252 or later: an older one has no `receivedAtMs` (the field name is
+ * looked for in the loaded `.node` file before the tests are collected).
+ * Without such an addon the test is skipped and says so, unless
+ * ROTIFER_REQUIRE_NATIVE_P2P=1 or ROTIFER_REQUIRE_NATIVE_MEMORY=1 (set by
+ * CI's "freshly built napi" step), which makes it fail instead. `ROTIFER_E2E_CLI` points it at another CLI
  * build.
  */
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
@@ -68,13 +69,21 @@ async function until(secs: number, check: () => Promise<boolean>): Promise<boole
   return false;
 }
 
-/** Whether the CLI's addon has a P2P node and v2 gene IDs (decided before collection). */
-function addonCanAnnounce(): boolean {
+/**
+ * What the CLI's addon can do, decided before collection: "none" (no P2P node
+ * or no v2 gene IDs), "old" (it can announce but predates `receivedAtMs`),
+ * "ok". The field name is a string napi compiles into the `.node` file.
+ */
+function addonSupport(): "none" | "old" | "ok" {
   const binding = pathToFileURL(join(dirname(CLI), "utils", "binding.js")).href;
   const probe = [
     `const { loadP2pNode, hasNativeGeneIdV2 } = await import(${JSON.stringify(binding)});`,
+    `const { createRequire } = await import("node:module");`,
+    `const { readFileSync } = await import("node:fs");`,
     `const node = loadP2pNode("127.0.0.1", 0, [], false);`,
-    `console.log(typeof node?.receivedAnnouncements === "function" && hasNativeGeneIdV2() ? "yes" : "no");`,
+    `if (typeof node?.receivedAnnouncements !== "function" || !hasNativeGeneIdV2()) { console.log("none"); process.exit(0); }`,
+    `const addons = Object.keys(createRequire(import.meta.url).cache).filter((f) => f.endsWith(".node"));`,
+    `console.log(addons.some((f) => readFileSync(f).includes("receivedAtMs")) ? "ok" : "old");`,
     `process.exit(0);`,
   ].join("\n");
   try {
@@ -83,16 +92,20 @@ function addonCanAnnounce(): boolean {
       timeout: 20_000,
       encoding: "utf-8",
     });
-    return out.trim().endsWith("yes");
+    const last = out.trim().split("\n").pop();
+    return last === "ok" || last === "old" ? last : "none";
   } catch {
-    return false;
+    return "none";
   }
 }
 
-const CAN_ANNOUNCE = addonCanAnnounce();
-if (!CAN_ANNOUNCE) {
+const SUPPORT = addonSupport();
+if (SUPPORT === "none") {
   if (REQUIRED) throw new Error("the native addon has no P2P node or no v2 gene IDs");
   console.warn("skipped: no native addon with a P2P node and v2 gene IDs");
+} else if (SUPPORT === "old") {
+  if (REQUIRED) throw new Error("the native addon predates receivedAtMs (T-252): rebuild it from this checkout");
+  console.warn("skipped: the native addon predates receivedAtMs (T-252)");
 }
 
 const homeA = join(ROOT, "a");
@@ -100,7 +113,7 @@ const homeB = join(ROOT, "b");
 const workspace = join(ROOT, "workspace");
 const GENE = "received-at-e2e";
 
-describe.skipIf(!CAN_ANNOUNCE)("network /received arrival time on real daemons", () => {
+describe.skipIf(SUPPORT !== "ok")("network /received arrival time on real daemons", () => {
   beforeAll(() => {
     grantP2pConsent(homeA);
     grantP2pConsent(homeB);
@@ -119,7 +132,7 @@ describe.skipIf(!CAN_ANNOUNCE)("network /received arrival time on real daemons",
     rmSync(ROOT, { recursive: true, force: true });
   });
 
-  it("lists a received announcement with receivedAtMs between its publication and its arrival", async (ctx) => {
+  it("lists a received announcement with receivedAtMs between its publication and its arrival", async () => {
     expect(cli(homeA, ["network", "start", "--port", "0", "--no-mdns"]).code).toBe(0);
     const a = await daemon<Status>(homeA, "/status");
     const addr = `${a.listenAddrs.find((x) => x.startsWith("/ip4/127.0.0.1/"))}/p2p/${a.peerId}`;
@@ -145,10 +158,6 @@ describe.skipIf(!CAN_ANNOUNCE)("network /received arrival time on real daemons",
     expect(arrived, "A never listed B's announcement").toBe(true);
 
     const receivedAtMs = found.entry?.receivedAtMs;
-    if (receivedAtMs === undefined && !REQUIRED) {
-      console.warn("skipped: the native addon predates receivedAtMs (T-252)");
-      ctx.skip();
-    }
     expect(typeof receivedAtMs, JSON.stringify(found.entry)).toBe("number");
     expect(receivedAtMs).toBeGreaterThanOrEqual(before);
     expect(receivedAtMs).toBeLessThanOrEqual(after);

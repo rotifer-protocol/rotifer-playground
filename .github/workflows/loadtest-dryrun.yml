@@ -11,6 +11,9 @@ name: Load-test dry run
 
 on:
   workflow_dispatch:
+  # TRIAL ONLY, never merged: run on push to this branch.
+  push:
+    branches: [claude/t252-dryrun-trial]
 
 permissions:
   contents: read

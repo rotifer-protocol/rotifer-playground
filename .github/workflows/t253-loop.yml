@@ -1,0 +1,56 @@
+# T-253 TEMPORARY: runs one test many times on a throwaway branch.
+# Lives only on claude/t253-loop-* branches; never merged into main.
+name: T-253 loop (temporary)
+
+on:
+  push:
+    branches: ['claude/t253-loop-*']
+
+permissions:
+  contents: read
+
+jobs:
+  loop:
+    name: loop ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
+    env:
+      TEST: p2p::node::tests::relay_server_cuts_a_circuit_at_its_byte_limit
+      ITERATIONS: "100"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+      - name: Build the test binary
+        run: |
+          set -o pipefail
+          cargo test --config 'profile.dev.package."*".opt-level=2' -p rotifer-core --features p2p-integration --lib --no-run 2>&1 | tee build.txt
+          bin=$(sed -n -E 's#^ *Executable unittests src/lib.rs \((target/[^)]+)\)$#\1#p' build.txt | tail -1)
+          test -x "$bin"
+          echo "BIN=$bin" >> "$GITHUB_ENV"
+      - name: Run the test ${{ env.ITERATIONS }} times in a row
+        run: |
+          pass=0; fail=0
+          for i in $(seq 1 "$ITERATIONS"); do
+            if "$BIN" --exact "$TEST" --test-threads=1 --nocapture > "run-$i.txt" 2>&1; then
+              pass=$((pass + 1)); r=pass
+            else
+              fail=$((fail + 1)); r=FAIL
+            fi
+            echo "run $i $r $(grep -m1 -o 'T253-DIAG.*' "run-$i.txt" || true)"
+            grep -q "1 passed" "run-$i.txt" || grep -q "1 failed" "run-$i.txt" || { echo "::error::run $i did not run the test"; cat "run-$i.txt"; exit 1; }
+          done
+          echo "part ${{ matrix.part }}: $pass passed, $fail failed of $ITERATIONS"
+          echo "$pass $fail" > tally.txt
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: t253-loop-${{ matrix.part }}
+          path: |
+            run-*.txt
+            tally.txt
+          retention-days: 7

@@ -1,0 +1,120 @@
+name: Load-test dry run
+
+# Runs the B3/B4 load-test tools (deploy/loadtest/, T-252) end to end on one
+# runner, with the "local" provider: 1 bootstrap node and 10 nodes, all on
+# 127.0.0.1, dialling only each other (-b with addresses from nodes.tsv).
+# No cloud, no token, nothing billed; the official public nodes are never
+# configured. It checks that the tools work. It is not the B3/B4 acceptance
+# run, and the report says so.
+#
+# Manual only. To run it: Actions → "Load-test dry run" → Run workflow.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dry-run:
+    name: Dry run (11 nodes on 127.0.0.1)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build TypeScript
+        run: npm run build
+
+      # receivedAtMs (T-252) is in the Rust of this commit, not in the
+      # platform package npm ci installs: build the addon here, as ci.yml's
+      # Test job does.
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+
+      - uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae # v2
+
+      - name: Build the napi addon from this checkout
+        working-directory: crates/rotifer-napi
+        run: npx napi build --release --platform
+
+      - name: Load that addon, not the platform package
+        run: node scripts/use-checkout-napi.mjs
+
+      - name: A rotifer command for this checkout
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          printf '#!/bin/sh\nexec node %s/dist/index.js "$@"\n' "$GITHUB_WORKSPACE" >"$RUNNER_TEMP/bin/rotifer"
+          chmod +x "$RUNNER_TEMP/bin/rotifer"
+          echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+          echo "RUN_DIR=$RUNNER_TEMP/lt" >>"$GITHUB_ENV"
+
+      - name: Up (two local machines)
+        run: |
+          deploy/loadtest/loadtest.sh up --run-dir "$RUN_DIR" --provider local --run-id dry \
+            --bootstrap-machines 1 --workers 1 --ttl-minutes 30
+
+      - name: Install
+        run: deploy/loadtest/loadtest.sh install --run-dir "$RUN_DIR" --cli "$(command -v rotifer)"
+
+      - name: Start 10 nodes behind 1 bootstrap node
+        run: |
+          deploy/loadtest/loadtest.sh start --run-dir "$RUN_DIR" --nodes-per-machine 10 --first-port 19100 \
+            --batch-size 5 --batch-pause 2
+
+      - name: Publish 20 announcements and collect
+        run: |
+          deploy/loadtest/loadtest.sh run --run-dir "$RUN_DIR" --announcements 20 --interval-seconds 3 \
+            --collect-seconds 5 --settle-seconds 20
+
+      - name: Down (stop the nodes, delete the machines, count what is left)
+        if: always()
+        run: |
+          if [ -f "$RUN_DIR/run.env" ]; then
+            deploy/loadtest/loadtest.sh down --run-dir "$RUN_DIR"
+          fi
+
+      - name: Analyse
+        run: |
+          node deploy/loadtest/analyze.mts --results "$RUN_DIR/results" --out "$RUN_DIR/report" \
+            --note "Dry run: one runner, 11 nodes on 127.0.0.1. It checks the tools only; it is not the B3/B4 acceptance run. 演练只验工具，不算验收。"
+          cat "$RUN_DIR/report/report.md" >>"$GITHUB_STEP_SUMMARY"
+
+      # What the dry run can check: every node was sampled, all 20
+      # announcements were published and collected, and none of the
+      # numbers is missing. The budgets themselves are the cloud run's.
+      - name: Check the tools produced every number
+        run: |
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const r = JSON.parse(readFileSync(process.env.RUN_DIR + "/report/report.json", "utf-8"));
+            const problems = [];
+            if (r.nodes !== 11) problems.push(`nodes: ${r.nodes}, want 11`);
+            if (r.announcements !== 20) problems.push(`announcements: ${r.announcements}, want 20`);
+            if (!(r.broadcast.pairsExpected > 0)) problems.push("no announcement was expected anywhere");
+            if (!(r.broadcast.pairsReceived > 0)) problems.push("no announcement arrived anywhere");
+            for (const [k, v] of Object.entries({
+              "broadcast.p90Ms": r.broadcast.p90Ms, "memory.maxMB": r.memory.maxMB, "cpu.medianPercent": r.cpu.medianPercent,
+              "bandwidth.medianKBps": r.bandwidth.medianKBps, "connections.max": r.connections.max, "search.p50Ms": r.search.p50Ms,
+            })) if (v === null || v === undefined) problems.push(`${k} is missing`);
+            if (r.crashes.nodesDown.length) problems.push(`nodes down: ${r.crashes.nodesDown.join(", ")}`);
+            if (problems.length) { console.error(problems.join("\n")); process.exit(1); }
+            console.log("every number is there");
+          '
+
+      - name: Upload the report and the raw records
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: loadtest-dryrun
+          path: |
+            ${{ runner.temp }}/lt/report/
+            ${{ runner.temp }}/lt/results/
+            ${{ runner.temp }}/lt/*.log
+          if-no-files-found: warn

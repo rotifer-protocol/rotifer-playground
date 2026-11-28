@@ -61,6 +61,15 @@ async function daemon<T>(home: string, path: string): Promise<T> {
   return (await res.json()) as T;
 }
 
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function until(secs: number, check: () => Promise<boolean>): Promise<boolean> {
   for (const end = Date.now() + secs * 1000; Date.now() < end; ) {
     if (await check()) return true;
@@ -126,11 +135,21 @@ describe.skipIf(SUPPORT !== "ok")("network /received arrival time on real daemon
     writeFileSync(join(geneDir, "SKILL.md"), "# received-at e2e gene\n");
   }, 30_000);
 
-  afterAll(() => {
-    cli(homeA, ["network", "stop"]);
-    cli(homeB, ["network", "stop"]);
-    rmSync(ROOT, { recursive: true, force: true });
-  });
+  // `network stop` can return while the daemon is still writing under
+  // ~/.rotifer (seen on macOS: ENOTEMPTY on rmdir), so wait for its process.
+  afterAll(async () => {
+    for (const home of [homeA, homeB]) {
+      let pid: number | undefined;
+      try {
+        pid = (JSON.parse(readFileSync(join(home, ".rotifer", "daemon.json"), "utf-8")) as { pid?: number }).pid;
+      } catch {
+        // never started
+      }
+      cli(home, ["network", "stop"]);
+      if (pid) await until(10, async () => !alive(pid));
+    }
+    rmSync(ROOT, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  }, 40_000);
 
   it("lists a received announcement with receivedAtMs between its publication and its arrival", async () => {
     expect(cli(homeA, ["network", "start", "--port", "0", "--no-mdns"]).code).toBe(0);

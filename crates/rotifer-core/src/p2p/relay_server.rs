@@ -381,7 +381,7 @@ impl RelayServerLimits {
             max_circuits: self.max_circuits,
             max_circuits_per_peer: self.max_circuits_per_peer,
             max_circuit_duration: Duration::from_secs(self.max_circuit_duration_secs),
-            max_circuit_bytes: self.max_circuit_bytes,
+            max_circuit_bytes: 0, // T-253 MUTATION: byte limit off
             circuit_src_rate_limiters: Vec::new(),
         };
 

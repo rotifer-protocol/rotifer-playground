@@ -171,6 +171,11 @@ cmd_up() {
 	RUN_ID="$FLAG_run_id" TTL_MINUTES="$FLAG_ttl_minutes" IMAGE="${FLAG_image:-}" SSH_KEY_REF="${FLAG_ssh_key_ref:-}"
 	SSH_KEY_FILE="${FLAG_ssh_key_file:-}"
 	provider_check
+	# A provider's firewall can cap the run's size (Vultr: 50 rules a group).
+	# Refuse before renting anything, not when the firewall is applied.
+	if [[ -n "${PROVIDER_MAX_MACHINES:-}" ]] && ((FLAG_bootstrap_machines + FLAG_workers > PROVIDER_MAX_MACHINES)); then
+		die "$FLAG_provider takes at most $PROVIDER_MAX_MACHINES machines per run ($PROVIDER_MAX_REASON); asked for $((FLAG_bootstrap_machines + FLAG_workers)). Use --provider hetzner for more."
+	fi
 	# Saved first, so `down` works even if creating fails halfway.
 	{
 		printf 'PROVIDER=%q\nRUN_ID=%q\nTTL_MINUTES=%q\nIMAGE=%q\nSSH_KEY_REF=%q\nSSH_KEY_FILE=%q\n' \

@@ -67,7 +67,10 @@ deploy/loadtest/loadtest.sh install --run-dir ./runs/b3-1 --cli-version 0.40.0 \
   --deploy-commit <sha> --bootstrap-quota-bytes 1073741824
 ```
 
-then `start`, `run` and `down` as in the dry run. Workers get Node (pinned by
+then `start`, `run` and `down` as in the dry run. A Vultr run takes at most
+49 machines: its firewall group holds 50 rules, one per machine plus SSH.
+`up` refuses a bigger run before renting anything. Use Hetzner for more
+(it allows 100 workers here). Workers get Node (pinned by
 SHA-256, `../p2p-server/node-version`) and `@rotifer/playground@<version>`;
 bootstrap machines get `deploy/p2p-server` at `--deploy-commit`, the way the
 official nodes run. The run never dials the official public nodes.

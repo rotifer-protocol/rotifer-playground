@@ -95,6 +95,26 @@ describe("loadtest scripts", () => {
     expect(existsSync(join(ROOT, "c2", "machines.tsv"))).toBe(false);
   });
 
+  it("refuse a Vultr run over 49 machines before renting any (50 firewall rules a group)", () => {
+    writeFileSync(join(ROOT, "key"), "not a key\n");
+    const token = join(ROOT, "vultr-token");
+    writeFileSync(token, "dummy-not-a-token\n");
+    chmodSync(token, 0o600);
+    const run = join(ROOT, "vultr-big");
+    const r = sh(
+      "loadtest.sh",
+      ["up", "--run-dir", run, "--provider", "vultr", "--run-id", "big", "--bootstrap-machines", "1", "--workers", "50",
+        "--ttl-minutes", "30", "--regions", "fra", "--type", "vc2-1c-1gb", "--image", "2284", "--ssh-key-ref", "k",
+        "--ssh-key-file", join(ROOT, "key"), "--operator-ip", "203.0.113.7", "--port-from", "19000", "--port-to", "19100"],
+      // A dead local port: had the check failed, no request could leave.
+      { LOADTEST_TOKEN_FILE: token, VULTR_API: "http://127.0.0.1:9" },
+    );
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("vultr takes at most 49 machines per run");
+    expect(r.err).toContain("--provider hetzner");
+    expect(existsSync(join(run, "machines.tsv")), "nothing rented").toBe(false);
+  });
+
   it("up, count and down with the local provider leave 0 machines billed", () => {
     const run = join(ROOT, "local");
     const up = sh("loadtest.sh", ["up", "--run-dir", run, "--provider", "local", "--run-id", "dry", "--bootstrap-machines", "1",

@@ -13,6 +13,11 @@ source "$PROVIDERS_DIR/common-cloud.sh"
 
 VULTR_API="${VULTR_API:-https://api.vultr.com/v2}"
 PROVIDER_BILLED=1
+# Checked by `up` before any machine is created. A powered-off Vultr
+# instance is still billed: `down` deletes instances, and `count` counts the
+# instances that still exist.
+PROVIDER_MAX_MACHINES=49
+PROVIDER_MAX_REASON="a firewall group holds 50 rules: one per machine plus SSH"
 
 provider_check() {
 	cloud_check_token

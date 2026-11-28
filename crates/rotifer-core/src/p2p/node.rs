@@ -5801,6 +5801,7 @@ mod tests {
         dialer.start().expect("start");
         dialer.subscribe(ANNOUNCEMENTS_TOPIC).expect("subscribe");
         let payload = vec![0u8; 8 * 1024];
+        let diag_started = std::time::Instant::now();
         let mut polls = 0u32;
         let mut published = 0u32;
         let cut = wait_until(15, || {
@@ -5817,6 +5818,13 @@ mod tests {
             polls += 1;
             false
         });
+        eprintln!(
+            "T253-DIAG cut={cut} published={published} after_ms={} behind={:?} dialer={:?} relay={:?}",
+            diag_started.elapsed().as_millis(),
+            behind.nat_traversal(),
+            dialer.nat_traversal(),
+            relay.node.relay_server_stats()
+        );
         assert!(
             cut,
             "the circuit must be cut at 4 KiB after {published} messages of 8 KiB (stats: {:?}, behind: {:?}, dialer: {:?})",

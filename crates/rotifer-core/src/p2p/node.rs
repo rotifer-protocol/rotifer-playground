@@ -5790,8 +5790,18 @@ mod tests {
         let mut dialer = test_node(&dir, "dialer", NetworkConfig { bootstrap_peers: vec![circuit], ..cfg(0) });
         dialer.start().expect("start");
         dialer.subscribe(ANNOUNCEMENTS_TOPIC).expect("subscribe");
+        let started = std::time::Instant::now();
+        let cut = wait_until(15, || relay.node.relay_server_stats().circuits_closed_over_bytes >= 1);
+        // T-253 DIAGNOSTIC ONLY (temporary branch, never merged).
+        eprintln!(
+            "T253-DIAG cut={cut} after_ms={} behind={:?} dialer={:?} relay={:?}",
+            started.elapsed().as_millis(),
+            behind.nat_traversal(),
+            dialer.nat_traversal(),
+            relay.node.relay_server_stats()
+        );
         assert!(
-            wait_until(15, || relay.node.relay_server_stats().circuits_closed_over_bytes >= 1),
+            cut,
             "the circuit must be cut at 4 KiB (stats: {:?})",
             relay.node.relay_server_stats()
         );

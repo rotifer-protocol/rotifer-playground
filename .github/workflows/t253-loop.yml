@@ -19,6 +19,7 @@ jobs:
       matrix:
         part: [1, 2, 3, 4]
     env:
+      CARGO_TERM_COLOR: never
       TEST: p2p::node::tests::relay_server_cuts_a_circuit_at_its_byte_limit
       ITERATIONS: "100"
     steps:

@@ -5774,7 +5774,17 @@ mod tests {
     }
 
     /// Test 7: a circuit is cut once `max_circuit_bytes` crossed it (here
-    /// 4 KiB; Identify, Kademlia and GossipSub start-up alone exceed it).
+    /// 4 KiB).
+    ///
+    /// Start-up traffic alone is not enough (T-253): on loopback the two ends
+    /// hole-punch a direct connection almost every run, and GossipSub then
+    /// sends on either connection (one queue per peer), so in about 1 run in
+    /// 400 the circuit stayed under 4 KiB for 15 s and was never cut (main
+    /// run 45919613412). So the dialer publishes 8 KiB messages, one a
+    /// second until the cut: one of them on the circuit is enough, as it
+    /// cannot cross 4 KiB whole. At most 8 (64 KiB with start-up traffic),
+    /// well under the 128 KiB default, so a relay that ignored the 4 KiB
+    /// setting would not cut this circuit either.
     #[test]
     #[cfg_attr(not(feature = "p2p-integration"), ignore = "integration: relay server on real loopback nodes")]
     fn relay_server_cuts_a_circuit_at_its_byte_limit() {
@@ -5790,10 +5800,29 @@ mod tests {
         let mut dialer = test_node(&dir, "dialer", NetworkConfig { bootstrap_peers: vec![circuit], ..cfg(0) });
         dialer.start().expect("start");
         dialer.subscribe(ANNOUNCEMENTS_TOPIC).expect("subscribe");
+        let payload = vec![0u8; 8 * 1024];
+        let mut polls = 0u32;
+        let mut published = 0u32;
+        let cut = wait_until(15, || {
+            if relay.node.relay_server_stats().circuits_closed_over_bytes >= 1 {
+                return true;
+            }
+            // One message a second: GossipSub drops a publish made before it
+            // knows the circuit and `behind`'s subscription, so the first
+            // ones may go nowhere.
+            if polls % 10 == 0 && published < 8 {
+                let _ = dialer.publish(ANNOUNCEMENTS_TOPIC, &payload);
+                published += 1;
+            }
+            polls += 1;
+            false
+        });
         assert!(
-            wait_until(15, || relay.node.relay_server_stats().circuits_closed_over_bytes >= 1),
-            "the circuit must be cut at 4 KiB (stats: {:?})",
-            relay.node.relay_server_stats()
+            cut,
+            "the circuit must be cut at 4 KiB after {published} messages of 8 KiB (stats: {:?}, behind: {:?}, dialer: {:?})",
+            relay.node.relay_server_stats(),
+            behind.nat_traversal(),
+            dialer.nat_traversal()
         );
         let s = relay.node.relay_server_stats();
         assert!(s.circuits_accepted >= 1, "{s:?}");

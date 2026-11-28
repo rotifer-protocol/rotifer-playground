@@ -220,6 +220,11 @@ cmd_collect() {
 		cpu=null
 		if [[ -n "$pid" ]] && ps_line="$(ps -o rss=,times= -p "$pid" 2>/dev/null)"; then
 			read -r rss cpu <<<"$ps_line"
+			# ps counts whole seconds; on Linux /proc counts clock ticks
+			# (utime + stime, fields 14 and 15, after the parenthesised name).
+			if [[ -r "/proc/$pid/stat" ]]; then
+				cpu="$(awk -v hz="$(getconf CLK_TCK)" '{ sub(/^.*\) /, ""); printf "%.2f", ($12 + $13) / hz }' "/proc/$pid/stat")"
+			fi
 		fi
 		if body="$(daemon_call "$home" GET /status 2>/dev/null)" && jq -e '.peerId' >/dev/null 2>&1 <<<"$body"; then
 			jq -c --arg m "$FLAG_machine" --argjson n "$node" --argjson t "$t" --argjson rss "${rss:-null}" --argjson cpu "${cpu:-null}" \

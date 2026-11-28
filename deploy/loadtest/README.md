@@ -109,7 +109,7 @@ counted as missing it.
 | Broadcast delay P90 and max, missing ratio | arrival − publication, per (node, announcement) | P90 < 5 s, none missing |
 | Search P50 and success rate | `search.jsonl` (`POST /search` latency) | P50 < 2 s |
 | Memory max and growth (MB/h) | RSS from `ps` of each node's daemon process (Node.js and the native node together) | < 50 MB |
-| CPU, median and max over nodes | CPU time from `ps` over each node's whole run (whole seconds: too coarse per interval) | < 2 % |
+| CPU, median and max over nodes | CPU time over each node's whole run, from `/proc/<pid>/stat` on Linux (clock ticks); `ps` elsewhere counts whole seconds only | < 2 % |
 | Bandwidth per node | machine byte counters (`/proc/net/dev`) ÷ nodes on it | < 10 KB/s |
 | Connections max | `status --json` inbound + outbound | ≤ 100 |
 | Nodes down, failed samples | samples a node did not answer | — |

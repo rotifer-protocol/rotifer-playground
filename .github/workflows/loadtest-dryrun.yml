@@ -103,6 +103,7 @@ jobs:
               "broadcast.p90Ms": r.broadcast.p90Ms, "memory.maxMB": r.memory.maxMB, "cpu.medianPercent": r.cpu.medianPercent,
               "bandwidth.medianKBps": r.bandwidth.medianKBps, "connections.max": r.connections.max, "search.p50Ms": r.search.p50Ms,
             })) if (v === null || v === undefined) problems.push(`${k} is missing`);
+            if (!(r.cpu.maxPercent > 0)) problems.push("CPU reads 0 on every node: the CPU counter is too coarse");
             if (r.crashes.nodesDown.length) problems.push(`nodes down: ${r.crashes.nodesDown.join(", ")}`);
             if (problems.length) { console.error(problems.join("\n")); process.exit(1); }
             console.log("every number is there");

@@ -354,7 +354,7 @@ export function markdown(rep: Report): string {
     `Samples with a full /received buffer (${RECEIVED_BUFFER}; arrivals may have been lost between samples): ${b.bufferFullSamples}.`,
     `Clock offsets against the orchestrator (ms): ${Object.keys(rep.clocks).length ? Object.entries(rep.clocks).map(([m, o]) => `${m} ${o}`).join(", ") : "none recorded"}.`,
     "",
-    "Bandwidth is each machine's network bytes shared by its nodes; CPU is each node's process time over its whole run (ps counts whole seconds), not split into idle and busy; memory is the RSS of each node's daemon process (Node.js and the native node together).",
+    "Bandwidth is each machine's network bytes shared by its nodes; CPU is each node's process time over its whole run, not split into idle and busy; memory is the RSS of each node's daemon process (Node.js and the native node together).",
     "",
   ];
   return lines.join("\n");

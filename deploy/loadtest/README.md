@@ -60,17 +60,22 @@ Only after the owner has approved the spend. You need:
 ```bash
 export LOADTEST_TOKEN_FILE=~/.config/rotifer-loadtest/hetzner.token
 deploy/loadtest/loadtest.sh up --run-dir ./runs/b3-1 --provider hetzner --run-id b3-1 \
-  --bootstrap-machines 2 --workers 10 --ttl-minutes 180 --regions fsn1,hel1 --type cx23 \
+  --bootstrap-machines 1 --workers 1 --ttl-minutes 180 --regions fsn1,hel1 --type cx23 \
   --image ubuntu-24.04 --ssh-key-ref loadtest --ssh-key-file ~/.ssh/loadtest \
-  --operator-ip 203.0.113.7 --port-from 19000 --port-to 19200
+  --operator-ip 203.0.113.7 --port-from 19000 --port-to 19200 --max-machines 2
 deploy/loadtest/loadtest.sh install --run-dir ./runs/b3-1 --cli-version 0.40.0 \
   --deploy-commit <sha> --bootstrap-quota-bytes 1073741824
 ```
 
 then `start`, `run` and `down` as in the dry run. A Vultr run takes at most
 49 machines: its firewall group holds 50 rules, one per machine plus SSH.
-`up` refuses a bigger run before renting anything. Use Hetzner for more
-(it allows 100 workers here). Workers get Node (pinned by
+`up` refuses a bigger run before renting anything.
+
+A Hetzner account caps its shared vCPUs (console → Limits), and a new
+account cannot raise the cap. `--max-machines` is required for Hetzner: the
+free shared vCPUs divided by the type's vCPUs (a CX23 has 2). `up` refuses a
+bigger run before renting anything. The number changes as servers come and
+go, so read it off the console before each run. Workers get Node (pinned by
 SHA-256, `../p2p-server/node-version`) and `@rotifer/playground@<version>`;
 bootstrap machines get `deploy/p2p-server` at `--deploy-commit`, the way the
 official nodes run. The run never dials the official public nodes.

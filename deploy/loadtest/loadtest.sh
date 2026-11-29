@@ -27,7 +27,10 @@ Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
           --bootstrap-machines B --workers W --ttl-minutes M
           cloud only: --regions R1,R2,... --type T --image I --ssh-key-ref K
                       --ssh-key-file PATH --operator-ip IP --port-from P --port-to Q
-      Create B bootstrap and W worker machines (spread over the regions in
+          hetzner only: --max-machines N (what the account's shared vCPU
+                      limit leaves free, from the console's Limits page)
+      Refuses, before renting anything, a run bigger than the provider
+      allows (vultr: 49 machines; hetzner: --max-machines). Create B bootstrap and W worker machines (spread over the regions in
       turn), then the firewall: P2P ports only between these machines, SSH
       only from your IP. Starts a watchdog that runs `down` after M minutes;
       each cloud machine also powers itself off then.
@@ -98,7 +101,7 @@ parse_flags() {
 		--run-dir | --provider | --run-id | --bootstrap-machines | --workers | --ttl-minutes | --regions | --type | \
 			--image | --ssh-key-ref | --ssh-key-file | --operator-ip | --port-from | --port-to | --cli | --cli-version | \
 			--deploy-commit | --bootstrap-quota-bytes | --nodes-per-machine | --first-port | --batch-size | --batch-pause | \
-			--announcements | --interval-seconds | --collect-seconds | --settle-seconds | --at)
+			--announcements | --interval-seconds | --collect-seconds | --settle-seconds | --at | --max-machines)
 			[[ $# -ge 2 && "$2" != --* ]] || die "$1 needs a value"
 			local name="${1#--}"
 			printf -v "FLAG_${name//-/_}" '%s' "$2"
@@ -167,6 +170,16 @@ cmd_up() {
 		require_int port-to 1024 65000
 		[[ "$FLAG_operator_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--operator-ip must be an IPv4 address"
 	fi
+	if [[ "$FLAG_provider" == hetzner ]]; then
+		# Hetzner caps an account's shared vCPUs, and a new account cannot
+		# raise the cap. What is free changes as servers come and go, so the
+		# operator reads it off the console and passes it; nothing guesses it.
+		[[ -n "${FLAG_max_machines:-}" ]] ||
+			die "missing --max-machines: how many more machines this Hetzner account may create (free shared vCPUs on the console's Limits page, divided by the type's vCPUs: a CX23 has 2)"
+		require_int max-machines 1 102
+		PROVIDER_MAX_MACHINES="$FLAG_max_machines"
+		PROVIDER_MAX_REASON="--max-machines: the account's free shared vCPUs, read off the Hetzner console's Limits page"
+	fi
 	need_tools
 	mkdir -p "$FLAG_run_dir"
 	RUN_DIR="$(cd "$FLAG_run_dir" && pwd)"
@@ -174,10 +187,10 @@ cmd_up() {
 	RUN_ID="$FLAG_run_id" TTL_MINUTES="$FLAG_ttl_minutes" IMAGE="${FLAG_image:-}" SSH_KEY_REF="${FLAG_ssh_key_ref:-}"
 	SSH_KEY_FILE="${FLAG_ssh_key_file:-}"
 	provider_check
-	# A provider's firewall can cap the run's size (Vultr: 50 rules a group).
-	# Refuse before renting anything, not when the firewall is applied.
+	# A provider can cap the run's size (Vultr: 50 firewall rules a group;
+	# Hetzner: the account's vCPU limit). Refuse before renting anything.
 	if [[ -n "${PROVIDER_MAX_MACHINES:-}" ]] && ((FLAG_bootstrap_machines + FLAG_workers > PROVIDER_MAX_MACHINES)); then
-		die "$FLAG_provider takes at most $PROVIDER_MAX_MACHINES machines per run ($PROVIDER_MAX_REASON); asked for $((FLAG_bootstrap_machines + FLAG_workers)). Use --provider hetzner for more."
+		die "$FLAG_provider takes at most $PROVIDER_MAX_MACHINES machines per run ($PROVIDER_MAX_REASON); asked for $((FLAG_bootstrap_machines + FLAG_workers)). Nothing was rented."
 	fi
 	# Saved first, so `down` works even if creating fails halfway.
 	{

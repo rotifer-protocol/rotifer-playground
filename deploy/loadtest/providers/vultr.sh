@@ -18,7 +18,7 @@ PROVIDER_BILLED=1
 # instance is still billed: `down` deletes instances, and `count` counts the
 # instances that still exist.
 PROVIDER_MAX_MACHINES=49
-PROVIDER_MAX_REASON="a firewall group holds 50 rules: one per machine plus SSH"
+PROVIDER_MAX_REASON="a firewall group holds 50 rules: one per machine plus SSH; --provider hetzner takes more if its account limit allows"
 
 provider_check() {
 	cloud_check_token

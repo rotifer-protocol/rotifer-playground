@@ -24,10 +24,11 @@ function sh(script: string, args: string[], env: Record<string, string> = {}): {
   return { code: r.status ?? -1, out: r.stdout ?? "", err: r.stderr ?? "" };
 }
 
-const cloudUp = (runDir: string) => [
+const cloudUp = (runDir: string, maxMachines: string[] = ["--max-machines", "3"]) => [
   "up", "--run-dir", runDir, "--provider", "hetzner", "--run-id", "t1", "--bootstrap-machines", "2", "--workers", "1",
   "--ttl-minutes", "30", "--regions", "fsn1", "--type", "cx23", "--image", "ubuntu-24.04", "--ssh-key-ref", "k",
   "--ssh-key-file", join(ROOT, "key"), "--operator-ip", "203.0.113.7", "--port-from", "19000", "--port-to", "19100",
+  ...maxMachines,
 ];
 
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
@@ -95,6 +96,26 @@ describe("loadtest scripts", () => {
     expect(open.err).toContain("make it 600");
     expect(open.err + open.out).not.toContain("dummy-not-a-token");
     expect(existsSync(join(ROOT, "c2", "machines.tsv"))).toBe(false);
+  });
+
+  it("refuse a Hetzner run without --max-machines, or over it, before renting any (account vCPU limit)", () => {
+    writeFileSync(join(ROOT, "key"), "not a key\n");
+    const token = join(ROOT, "hetzner-token");
+    writeFileSync(token, "dummy-not-a-token\n");
+    chmodSync(token, 0o600);
+    // A dead local port: had a check failed, no request could leave.
+    const env = { LOADTEST_TOKEN_FILE: token, HETZNER_API: "http://127.0.0.1:9" };
+    const none = sh("loadtest.sh", cloudUp(join(ROOT, "h-none"), []), env);
+    expect(none.code).toBe(1);
+    expect(none.err).toContain("missing --max-machines");
+    expect(existsSync(join(ROOT, "h-none", "machines.tsv"))).toBe(false);
+    // 2 bootstrap + 1 worker = 3 machines; the account has room for 2.
+    const over = sh("loadtest.sh", cloudUp(join(ROOT, "h-over"), ["--max-machines", "2"]), env);
+    expect(over.code).toBe(1);
+    expect(over.err).toContain("hetzner takes at most 2 machines per run");
+    expect(over.err).toContain("Limits page");
+    expect(over.err).not.toContain("curl");
+    expect(existsSync(join(ROOT, "h-over", "machines.tsv")), "nothing rented").toBe(false);
   });
 
   it("refuse a Vultr run over 49 machines before renting any (50 firewall rules a group)", () => {

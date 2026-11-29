@@ -138,6 +138,35 @@ describe("loadtest scripts", () => {
     expect(existsSync(join(run, "machines.tsv")), "nothing rented").toBe(false);
   });
 
+  it("read the wall clock without date, whose %3N reads ahead on uutils coreutils", () => {
+    // uutils' date (Ubuntu's, and the CI runners') drops the leading zeros of
+    // %N before cutting it to 3 digits: .022 s comes out as .224. A date on
+    // PATH that answers a wrong 13-digit time stands in for it; every time
+    // the scripts record must still fall between two reads of this clock.
+    const fake = join(ROOT, "fake-date");
+    mkdirSync(fake, { recursive: true });
+    writeFileSync(join(fake, "date"), "#!/bin/sh\necho 1000000000224\n");
+    chmodSync(join(fake, "date"), 0o755);
+    const env = { ...process.env, PATH: `${fake}:${process.env.PATH}` };
+    const reads: Record<string, () => string> = {
+      "node-host.sh clock": () => spawnSync("bash", [join(DIR, "node-host.sh"), "clock"], { env, encoding: "utf-8" }).stdout,
+      // loadtest.sh has no command that prints the time: run its now_ms.
+      "loadtest.sh now_ms": () =>
+        spawnSync("bash", ["-c", `eval "$(sed -n '/^now_ms() {/,/^}/p' "$0")"; now_ms`, join(DIR, "loadtest.sh")], {
+          env,
+          encoding: "utf-8",
+        }).stdout,
+    };
+    for (const [name, read] of Object.entries(reads)) {
+      const before = Date.now();
+      const out = read().trim();
+      const after = Date.now();
+      expect(out, name).toMatch(/^\d{13}$/);
+      expect(Number(out), name).toBeGreaterThanOrEqual(before - 1);
+      expect(Number(out), name).toBeLessThanOrEqual(after + 1);
+    }
+  });
+
   it("up, count and down with the local provider leave 0 machines billed", () => {
     const run = join(ROOT, "local");
     const up = sh("loadtest.sh", ["up", "--run-dir", run, "--provider", "local", "--run-id", "dry", "--bootstrap-machines", "1",

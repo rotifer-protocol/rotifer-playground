@@ -86,9 +86,18 @@ die() {
 }
 
 now_ms() {
-	local ms
-	ms="$(date +%s%3N 2>/dev/null || true)"
-	if [[ "$ms" =~ ^[0-9]{13}$ ]]; then printf '%s\n' "$ms"; else node -e 'console.log(Date.now())'; fi
+	# Wall clock in ms, read in this shell: bash 5's EPOCHREALTIME, else node.
+	# Not `date +%s%3N`: uutils coreutils' date (Ubuntu's date since 25.10,
+	# and the CI runners') drops the leading zeros of %N before cutting it to
+	# 3 digits, so in the first 100 ms of each second it reads 100-900 ms
+	# ahead (.022 s comes out as .224). That made a quarter of the dry run's
+	# arrivals look earlier than their publication (T-252).
+	if [[ -n "${EPOCHREALTIME:-}" ]]; then
+		local s="${EPOCHREALTIME%[.,]*}" f="${EPOCHREALTIME#*[.,]}000"
+		printf '%s%s\n' "$s" "${f:0:3}"
+	else
+		node -e 'console.log(Date.now())'
+	fi
 }
 
 parse_flags() {

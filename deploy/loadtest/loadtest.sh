@@ -492,10 +492,27 @@ fetch_all() {
 # billed_count STEP: set BILLED to how many machines of the run the provider
 # still bills. When the provider cannot be asked (network, token, an answer
 # that is not a list), the count is unknown: die, never report 0.
+# A list can also be wrong without failing (11-30: Vultr's ?tag= gave 0 for
+# an active machine). So every machine machines.tsv names that the list
+# leaves out is asked for by id, where the provider can: one that still
+# exists, or cannot be asked about, makes the count unknown too.
 billed_count() {
-	local out
+	local out name id rc
 	out="$(provider_list "$RUN_ID")" ||
 		die "$PROVIDER: $1: listing the machines of run $RUN_ID failed, so how many are still billed is unknown. Check the provider's console."
+	if [[ -f "$RUN_DIR/machines.tsv" ]] && declare -F provider_exists >/dev/null; then
+		while IFS=$'\t' read -r name id _; do
+			[[ -n "$id" ]] || continue
+			grep -qxF -- "$id" <<<"$(cut -f1 <<<"$out")" && continue
+			rc=0
+			provider_exists "$id" || rc=$?
+			case "$rc" in
+			1) ;;
+			0) die "$PROVIDER: $1: $name ($id) still exists but the list of run $RUN_ID leaves it out, so the list cannot be trusted and how many are still billed is unknown. Check the provider's console." ;;
+			*) die "$PROVIDER: $1: asking whether $name ($id) still exists failed, so how many are still billed is unknown. Check the provider's console." ;;
+			esac
+		done < <(machines)
+	fi
 	BILLED="$(printf '%s\n' "$out" | grep -c . || true)"
 }
 

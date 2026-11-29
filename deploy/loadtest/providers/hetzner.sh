@@ -56,11 +56,12 @@ provider_list() {
 	done
 }
 
-provider_delete() { cloud_api DELETE "$HETZNER_API/servers/$1" >/dev/null; }
+# In a subshell: a failed call returns here, so down still counts what is left.
+provider_delete() { (cloud_api DELETE "$HETZNER_API/servers/$1" >/dev/null); }
 
 # After the machines: the firewall (free, but leave nothing behind).
 provider_cleanup() {
 	local ids id
 	ids="$(cloud_api GET "$HETZNER_API/firewalls?label_selector=rotifer-loadtest%3D$1" | jq -r '.firewalls[].id')" || return 1
-	for id in $ids; do cloud_api DELETE "$HETZNER_API/firewalls/$id" >/dev/null || true; done
+	for id in $ids; do (cloud_api DELETE "$HETZNER_API/firewalls/$id" >/dev/null) || true; done
 }

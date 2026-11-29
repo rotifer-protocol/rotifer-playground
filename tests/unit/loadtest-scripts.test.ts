@@ -431,7 +431,8 @@ describe("down and count when the cloud API fails", () => {
     const token = join(ROOT, "api-token");
     writeFileSync(token, "dummy-not-a-token\n");
     chmodSync(token, 0o600);
-    return { dir, env: { LOADTEST_TOKEN_FILE: token } };
+    // Calls are retried with backoff; a short wait keeps the failure cases quick.
+    return { dir, env: { LOADTEST_TOKEN_FILE: token, LOADTEST_API_RETRY_SECONDS: "0.05" } };
   }
 
   const PROVIDERS: Array<[string, string]> = [["hetzner", "HETZNER_API"], ["vultr", "VULTR_API"]];
@@ -471,3 +472,268 @@ describe("down and count when the cloud API fails", () => {
     }
   }
 });
+
+/**
+ * Vultr list, retries and create against a fake API that answers the way the
+ * real one did on 2026-11-30 (read-only probe through the run's fixed exit):
+ * every instance carries all 46 fields the real answer had, including the old
+ * single `tag` (empty) next to `tags`; `?tag=` filters on that old field, so it
+ * finds none of the run's machines (the b3-0d run: `?tag=rotifer-loadtest-b3-0d`
+ * gave 0 while the machine was active); lists come in pages linked by
+ * `meta.links.next`, with `meta.total`. Failures are injected per request: the
+ * connection is dropped with no answer, as curl 35 on 11-30.
+ */
+describe("vultr: list, retries and create on the real answer's shape", () => {
+  type Inst = Record<string, unknown> & { id: string; label: string; tags: string[]; tag: string };
+  const RECORDED_KEYS = [
+    "allowed_bandwidth", "app_id", "boot_method", "date_created", "disk", "enable_memorybacking", "features",
+    "firewall_group_id", "gateway_v4", "hostname", "id", "image_id", "internal_ip", "is_app_eol", "is_os_eol", "kvm",
+    "label", "lock_reason", "main_ip", "max_extra_ipv4", "netmask_v4", "os", "os_id", "plan", "power_status",
+    "preempted", "preemptible", "preemptible_date_terminate", "preemptible_sec_terminate", "ram", "region",
+    "script_id", "server_status", "snapshot_id", "status", "tag", "tags", "user_scheme", "v6_main_ip", "v6_network",
+    "v6_network_size", "vcpu_count", "vke_cluster_id", "vke_cluster_label", "vpc_only", "vpcs",
+  ];
+  function inst(id: string, label: string, tags: string[], ip: string): Inst {
+    const o: Record<string, unknown> = Object.fromEntries(RECORDED_KEYS.map((k) => [k, ""]));
+    Object.assign(o, {
+      id, label, hostname: label, tags, tag: "", main_ip: ip, status: "active", power_status: "running",
+      server_status: "ok", region: "fra", plan: "vc2-2c-4gb", os: "Ubuntu 24.04 LTS x64", os_id: 2284, ram: 4096,
+      disk: 80, vcpu_count: 2, allowed_bandwidth: 4, features: [], vpcs: [], is_app_eol: false, is_os_eol: false,
+      preempted: false, preemptible: false, vpc_only: false, date_created: "2026-11-30T00:21:00+00:00",
+    });
+    return o as Inst;
+  }
+  const RUN = "dbbeee32-1174-486f-8fc5-0238fe4bedba";
+  const OFFICIAL = "0f0f0f0f-0000-4000-8000-000000000002";
+
+  interface Fail { method: string; path: RegExp; times: number; after?: "apply" }
+  let instances: Inst[] = [];
+  let fails: Fail[] = [];
+  let hide = new Set<string>();
+  let calls: string[] = [];
+  let server: Server;
+  let api = "";
+  const PAGE = 2;
+
+  function reset(list: Inst[]) {
+    instances = list;
+    fails = [];
+    hide = new Set();
+    calls = [];
+  }
+  const json = (res: import("node:http").ServerResponse, code: number, body: unknown) => {
+    res.writeHead(code, { "content-type": "application/json" });
+    res.end(JSON.stringify(body));
+  };
+
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (d) => (raw += d));
+      req.on("end", () => {
+        const u = new URL(req.url ?? "/", "http://x");
+        const m = req.method ?? "GET";
+        calls.push(`${m} ${u.pathname}${u.search}`);
+        const f = fails.find((x) => x.method === m && x.path.test(u.pathname) && x.times > 0);
+        if (f) {
+          f.times--;
+          if (f.after === "apply") handle(m, u, raw, null); // the call takes effect; no answer is sent
+          req.socket.destroy();
+          return;
+        }
+        handle(m, u, raw, res);
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    api = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+  afterAll(() => new Promise<void>((r) => server.close(() => r())));
+
+  function handle(m: string, u: URL, raw: string, res: import("node:http").ServerResponse | null) {
+    const send = (code: number, body?: unknown) => {
+      if (!res || res.destroyed) return;
+      if (body === undefined) {
+        res.writeHead(code);
+        res.end();
+      } else json(res, code, body);
+    };
+    const one = u.pathname.match(/^\/instances\/([^/]+)$/);
+    if (m === "GET" && u.pathname === "/instances") {
+      const tag = u.searchParams.get("tag");
+      const all = instances.filter((i) => !hide.has(i.id) && (tag === null || i.tag === tag));
+      const per = Math.min(PAGE, Number(u.searchParams.get("per_page") ?? PAGE));
+      const off = u.searchParams.get("cursor") ? Number(Buffer.from(u.searchParams.get("cursor")!, "base64").toString().split(":")[1]) : 0;
+      const next = off + per < all.length ? Buffer.from(`next:${off + per}`).toString("base64") : "";
+      send(200, { instances: all.slice(off, off + per), meta: { total: all.length, links: { next, prev: "" } } });
+    } else if (m === "GET" && one) {
+      const i = instances.find((x) => x.id === one[1]);
+      if (i) send(200, { instance: i });
+      else send(404, { error: "Invalid instance-id.", status: 404 });
+    } else if (m === "DELETE" && one) {
+      const n = instances.length;
+      instances = instances.filter((x) => x.id !== one[1]);
+      send(instances.length < n ? 204 : 404, instances.length < n ? undefined : { error: "Invalid instance-id.", status: 404 });
+    } else if (m === "POST" && u.pathname === "/instances") {
+      const b = JSON.parse(raw);
+      const i = inst(`new-${instances.length + 1}-0000-4000-8000-000000000000`, b.label, b.tags ?? [], "198.51.100.9");
+      instances.push(i);
+      send(202, { instance: { ...i, main_ip: "0.0.0.0" } });
+    } else if (m === "GET" && u.pathname === "/firewalls") {
+      send(200, { firewall_groups: [], meta: { total: 0, links: { next: "", prev: "" } } });
+    } else send(204);
+  }
+
+  function runDir(tag: string, withMachines = false): { dir: string; env: Record<string, string> } {
+    const dir = join(ROOT, `vultr-${tag}`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "run.env"), "PROVIDER=vultr\nRUN_ID=t1\n");
+    if (withMachines) {
+      writeFileSync(join(dir, "machines.tsv"), `name\tid\tip\trole\tregion\nt1-b1\t${RUN}\t198.51.100.1\tbootstrap\tfra\n`);
+    }
+    const token = join(ROOT, "vultr-api-token");
+    writeFileSync(token, "dummy-not-a-token\n");
+    chmodSync(token, 0o600);
+    return { dir, env: { LOADTEST_TOKEN_FILE: token, VULTR_API: api, LOADTEST_API_RETRY_SECONDS: "0.05" } };
+  }
+  function shAsync(args: string[], env: Record<string, string>, script = join(DIR, "loadtest.sh")) {
+    return new Promise<{ code: number; out: string; err: string }>((resolve) => {
+      const child = spawn("bash", [script, ...args], { env: { ...process.env, ...env } });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => (out += d));
+      child.stderr.on("data", (d) => (err += d));
+      const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        resolve({ code: code ?? -1, out, err });
+      });
+    });
+  }
+  /** The run's machine last, on the third page; an official node and another run's machine before it. */
+  const account = () => [
+    inst(OFFICIAL, "rotifer-node-2", [], "203.0.113.2"),
+    inst("aaaaaaaa-0000-4000-8000-000000000010", "t10-w1", ["rotifer-loadtest-t10"], "203.0.113.10"),
+    inst("aaaaaaaa-0000-4000-8000-000000000011", "t1x-b1", [], "203.0.113.11"),
+    inst("aaaaaaaa-0000-4000-8000-000000000012", "t1-b1-old", [], "203.0.113.12"),
+    inst(RUN, "t1-b1", ["rotifer-loadtest-t1"], "198.51.100.1"),
+  ];
+
+  it("count finds the run's machine although ?tag= finds none, and down deletes only it (fix 1)", async () => {
+    reset(account());
+    const { dir, env } = runDir("list");
+    const count = await shAsync(["count", "--run-dir", dir], env);
+    expect(count.code, count.err).toBe(0);
+    expect(count.out.trim()).toBe("1");
+    expect(calls.some((c) => c.includes("tag=")), "no server-side tag filter").toBe(false);
+    const down = await shAsync(["down", "--run-dir", dir], env);
+    expect(down.code, down.err).toBe(0);
+    expect(down.out).toContain("machines still billed for run t1: 0");
+    expect(calls.filter((c) => c.startsWith("DELETE /instances/"))).toEqual([`DELETE /instances/${RUN}`]);
+    expect(instances.map((i) => i.label)).toEqual(["rotifer-node-2", "t10-w1", "t1x-b1", "t1-b1-old"]);
+  });
+
+  it("count retries a dropped connection, and fails without a number when it keeps failing (fix 3, 4)", async () => {
+    reset(account());
+    const { dir, env } = runDir("retry");
+    fails = [{ method: "GET", path: /^\/instances$/, times: 2 }];
+    const ok = await shAsync(["count", "--run-dir", dir], env);
+    expect(ok.code, ok.err).toBe(0);
+    expect(ok.out.trim()).toBe("1");
+    expect(ok.err).toContain("retrying");
+    fails = [{ method: "GET", path: /^\/instances$/, times: 1000 }];
+    const bad = await shAsync(["count", "--run-dir", dir], env);
+    expect(bad.code).not.toBe(0);
+    expect(bad.out.trim()).toBe("");
+    expect(bad.err).toContain("unknown");
+  });
+
+  it("count refuses a list that misses a machine machines.tsv names and that still exists (fix 4)", async () => {
+    reset(account());
+    hide.add(RUN); // a list that does not show it, as ?tag= did on 11-30
+    const { dir, env } = runDir("hidden", true);
+    const count = await shAsync(["count", "--run-dir", dir], env);
+    expect(count.code).not.toBe(0);
+    expect(count.out.trim()).toBe("");
+    expect(count.err).toContain(`t1-b1 (${RUN}) still exists`);
+    hide.clear();
+    instances = instances.filter((i) => i.id !== RUN); // really gone: the 404 is believed
+    const gone = await shAsync(["count", "--run-dir", dir], env);
+    expect(gone.code, gone.err).toBe(0);
+    expect(gone.out.trim()).toBe("0");
+  });
+
+  it("down survives a dropped DELETE: a retry that finds the machine gone counts as deleted (fix 3)", async () => {
+    reset(account());
+    const { dir, env } = runDir("del-lost");
+    fails = [{ method: "DELETE", path: /^\/instances\//, times: 1, after: "apply" }];
+    const down = await shAsync(["down", "--run-dir", dir], env);
+    expect(down.code, down.err).toBe(0);
+    expect(down.out).toContain("machines still billed for run t1: 0");
+    expect(down.err).toContain("deleted t1-b1");
+    expect(down.err).not.toContain("deleting t1-b1");
+    expect(instances.some((i) => i.id === RUN)).toBe(false);
+  });
+
+  it("down that cannot delete still lists again and exits non-zero, naming what is left (fix 4)", async () => {
+    reset(account());
+    const { dir, env } = runDir("del-never");
+    fails = [{ method: "DELETE", path: /^\/instances\//, times: 1000 }];
+    const down = await shAsync(["down", "--run-dir", dir], env);
+    expect(down.code).not.toBe(0);
+    expect(down.out).toContain("machines still billed for run t1: 1");
+    expect(down.err).toContain("still billed");
+    expect(calls.filter((c) => c === "GET /instances?per_page=100").length, "listed again after deleting").toBeGreaterThanOrEqual(2);
+  });
+
+  /** provider_create alone, sourced the way loadtest.sh sources a provider. */
+  function create(env: Record<string, string>) {
+    const harness = join(ROOT, "vultr-create.sh");
+    writeFileSync(
+      harness,
+      [
+        "set -uo pipefail",
+        `PROVIDERS_DIR=${JSON.stringify(join(DIR, "providers"))}`,
+        "log() { printf 'loadtest.sh: %s\\n' \"$*\" >&2; }",
+        "die() { log \"$@\"; exit 1; }",
+        "RUN_ID=t1 IMAGE=2284 SSH_KEY_REF=k TTL_MINUTES=30",
+        'source "$PROVIDERS_DIR/vultr.sh"',
+        "provider_create t1-b1 fra vc2-2c-4gb",
+        "",
+      ].join("\n"),
+    );
+    return shAsync([], env, harness);
+  }
+  const posts = () => calls.filter((c) => c === "POST /instances").length;
+
+  it("create whose answer is lost after the machine was made does not make a second one (fix 3)", async () => {
+    reset([inst(OFFICIAL, "rotifer-node-2", [], "203.0.113.2")]);
+    fails = [{ method: "POST", path: /^\/instances$/, times: 1, after: "apply" }];
+    const r = await create(runDir("create-lost").env);
+    expect(r.code, r.err).toBe(0);
+    expect(posts()).toBe(1);
+    expect(instances.filter((i) => i.label === "t1-b1")).toHaveLength(1);
+    expect(r.out.trim()).toBe(`${instances[1].id}\t198.51.100.9`);
+  });
+
+  it("create that never reached the API is tried again, once the list shows no such machine (fix 3)", async () => {
+    reset([inst(OFFICIAL, "rotifer-node-2", [], "203.0.113.2")]);
+    fails = [{ method: "POST", path: /^\/instances$/, times: 1 }];
+    const r = await create(runDir("create-retry").env);
+    expect(r.code, r.err).toBe(0);
+    expect(posts()).toBe(2);
+    expect(instances.filter((i) => i.label === "t1-b1")).toHaveLength(1);
+  });
+
+  it("create does not try again when it cannot tell whether the machine was made (fix 3)", async () => {
+    reset([inst(OFFICIAL, "rotifer-node-2", [], "203.0.113.2")]);
+    fails = [
+      { method: "POST", path: /^\/instances$/, times: 1 },
+      { method: "GET", path: /^\/instances$/, times: 1000 },
+    ];
+    const r = await create(runDir("create-unknown").env);
+    expect(r.code).not.toBe(0);
+    expect(posts()).toBe(1);
+    expect(r.err).toContain("cannot tell whether");
+  });
+});
+

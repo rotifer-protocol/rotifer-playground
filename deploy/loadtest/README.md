@@ -78,6 +78,9 @@ official nodes run. The run never dials the official public nodes.
 **Stopping the bill.** `down` deletes every machine the provider lists under
 the run's label or tag, deletes the firewall, then counts what is still
 billed and exits 1 unless that is 0. `count` prints that number at any time.
+When the provider cannot be asked (no network, the token refused, an answer
+that is not a list), both exit 1 without a number and name the provider and
+the call: an unknown count is never reported as 0.
 `up` also starts a local watchdog that runs `down` when `--ttl-minutes` is
 over, and every machine powers itself off then. A powered-off machine is
 still billed (Vultr bills it in full), so the watchdog and `down` are what

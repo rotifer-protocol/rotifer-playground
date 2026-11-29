@@ -4,9 +4,11 @@
  * and names it, a cloud provider refuses to start without a private token
  * file, and up → count → down leaves nothing billed.
  */
-import { describe, it, expect, afterAll } from "vitest";
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { spawn, spawnSync } from "node:child_process";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -132,4 +134,108 @@ describe("loadtest scripts", () => {
     expect(sh("loadtest.sh", ["count", "--run-dir", run]).out.trim()).toBe("0");
     expect(existsSync(join(run, "watchdog.pid")), "down stops the watchdog").toBe(false);
   });
+});
+
+/**
+ * `down` and `count` are what tells you nothing is billed any more. When the
+ * cloud API cannot answer, the count is unknown: they must fail, name the
+ * provider and the step, and never print 0. A fake API on loopback plays each
+ * failure; "ok" is the control (an empty run really is 0).
+ */
+describe("down and count when the cloud API fails", () => {
+  type Mode = "ok" | "401" | "garbage" | "nolist";
+  let mode: Mode = "ok";
+  let server: Server;
+  let api = "";
+
+  /** Like sh(), but async: the fake API lives in this process and must keep answering. */
+  function shAsync(args: string[], env: Record<string, string>): Promise<{ code: number; out: string; err: string }> {
+    return new Promise((resolve) => {
+      const child = spawn("bash", [join(DIR, "loadtest.sh"), ...args], { env: { ...process.env, ...env } });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => (out += d));
+      child.stderr.on("data", (d) => (err += d));
+      const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        resolve({ code: code ?? -1, out, err });
+      });
+    });
+  }
+
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      const url = req.url ?? "";
+      if (mode === "401") {
+        res.writeHead(401, { "content-type": "application/json" });
+        res.end('{"error":{"message":"unable to authenticate"}}');
+      } else if (mode === "garbage") {
+        res.writeHead(200, { "content-type": "text/html" });
+        res.end("<html>maintenance</html>");
+      } else if (mode === "nolist") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end('{"meta":{}}');
+      } else if (url.startsWith("/servers")) {
+        res.end('{"servers":[],"meta":{"pagination":{"next_page":null}}}');
+      } else if (url.startsWith("/instances")) {
+        res.end('{"instances":[],"meta":{"links":{"next":""}}}');
+      } else if (url.startsWith("/firewalls")) {
+        res.end('{"firewalls":[],"firewall_groups":[]}');
+      } else {
+        res.end("{}");
+      }
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    api = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  afterAll(() => new Promise<void>((r) => server.close(() => r())));
+
+  function runDir(provider: string, tag: string): { dir: string; env: Record<string, string> } {
+    const dir = join(ROOT, `api-${provider}-${tag}`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "run.env"), `PROVIDER=${provider}\nRUN_ID=t1\n`);
+    const token = join(ROOT, "api-token");
+    writeFileSync(token, "dummy-not-a-token\n");
+    chmodSync(token, 0o600);
+    return { dir, env: { LOADTEST_TOKEN_FILE: token } };
+  }
+
+  const PROVIDERS: Array<[string, string]> = [["hetzner", "HETZNER_API"], ["vultr", "VULTR_API"]];
+  const FAILURES: Array<[string, Mode | "network"]> = [
+    ["the API cannot be reached", "network"],
+    ["the token is refused (HTTP 401)", "401"],
+    ["the answer is not JSON", "garbage"],
+    ["the answer has no machine list", "nolist"],
+  ];
+
+  for (const [provider, apiVar] of PROVIDERS) {
+    it(`${provider}: an empty run counts 0 and down succeeds (control)`, async () => {
+      mode = "ok";
+      const { dir, env } = runDir(provider, "ok");
+      const count = await shAsync(["count", "--run-dir", dir], { ...env, [apiVar]: api });
+      expect(count.code, count.err).toBe(0);
+      expect(count.out.trim()).toBe("0");
+      const down = await shAsync(["down", "--run-dir", dir], { ...env, [apiVar]: api });
+      expect(down.code, down.err).toBe(0);
+      expect(down.out).toContain("machines still billed for run t1: 0");
+    });
+
+    for (const [what, m] of FAILURES) {
+      it(`${provider}: count and down fail, naming the provider, when ${what}`, async () => {
+        mode = m === "network" ? "ok" : m;
+        const { dir, env } = runDir(provider, m);
+        const target = m === "network" ? "http://127.0.0.1:9" : api;
+        for (const cmd of ["count", "down"]) {
+          const r = await shAsync([cmd, "--run-dir", dir], { ...env, [apiVar]: target });
+          expect(r.code, `${cmd}: ${r.out}${r.err}`).not.toBe(0);
+          expect(r.out, `${cmd} printed a count`).not.toMatch(/^\s*0\s*$|billed for run t1: 0/m);
+          expect(r.err, cmd).toContain(provider);
+          expect(r.err, cmd).toContain("unknown");
+          expect(r.err + r.out, "the token never shows").not.toContain("dummy-not-a-token");
+        }
+      }, 120_000);
+    }
+  }
 });

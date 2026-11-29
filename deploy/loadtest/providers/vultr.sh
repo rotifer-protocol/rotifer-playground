@@ -11,6 +11,7 @@
 # shellcheck source=common-cloud.sh
 source "$PROVIDERS_DIR/common-cloud.sh"
 
+PROVIDER_NAME=vultr
 VULTR_API="${VULTR_API:-https://api.vultr.com/v2}"
 PROVIDER_BILLED=1
 # Checked by `up` before any machine is created. A powered-off Vultr
@@ -54,17 +55,26 @@ provider_firewall() {
 	done
 	cloud_api POST "$VULTR_API/firewalls/$group/rules" "$(jq -nc --arg s "$op" \
 		'{ip_type: "v4", protocol: "tcp", subnet: $s, subnet_size: 32, port: "22"}')" >/dev/null
+	local listed
+	listed="$(provider_list "$run")" || die "vultr: listing the run's instances failed: the firewall group is not attached"
 	while IFS=$'\t' read -r id _; do
+		[[ -n "$id" ]] || continue
 		cloud_api PATCH "$VULTR_API/instances/$id" "$(jq -nc --arg g "$group" '{firewall_group_id: $g}')" >/dev/null
-	done < <(provider_list "$run")
+	done <<<"$listed"
 }
 
+# Runs inside $(...), where bash does not apply set -e: every step that can
+# fail returns 1 itself, so a failed or unreadable page is never an empty list.
 provider_list() {
 	local cursor="" resp
 	while :; do
-		resp="$(cloud_api GET "$VULTR_API/instances?tag=rotifer-loadtest-$1&per_page=100${cursor:+&cursor=$cursor}")"
-		jq -r '.instances[] | [.id, .label] | @tsv' <<<"$resp"
-		cursor="$(jq -r '.meta.links.next // empty' <<<"$resp")"
+		resp="$(cloud_api GET "$VULTR_API/instances?tag=rotifer-loadtest-$1&per_page=100${cursor:+&cursor=$cursor}")" || return 1
+		jq -r '.instances | if type == "array" then .[] | [.id, .label] | @tsv else error("no instances array") end' \
+			<<<"$resp" 2>/dev/null || {
+			log "vultr: GET /instances: the answer is not an instance list"
+			return 1
+		}
+		cursor="$(jq -r '.meta.links.next // empty' <<<"$resp" 2>/dev/null)" || return 1
 		[[ -n "$cursor" ]] || break
 	done
 }
@@ -74,6 +84,6 @@ provider_delete() { cloud_api DELETE "$VULTR_API/instances/$1" >/dev/null; }
 provider_cleanup() {
 	local ids id
 	ids="$(cloud_api GET "$VULTR_API/firewalls?per_page=100" |
-		jq -r --arg d "rotifer-loadtest-$1" '.firewall_groups[] | select(.description == $d) | .id')"
+		jq -r --arg d "rotifer-loadtest-$1" '.firewall_groups[] | select(.description == $d) | .id')" || return 1
 	for id in $ids; do cloud_api DELETE "$VULTR_API/firewalls/$id" >/dev/null || true; done
 }

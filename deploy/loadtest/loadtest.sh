@@ -52,10 +52,13 @@ Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
 
   down    --run-dir DIR
       fetch, stop the nodes, delete every machine of the run, then count
-      what is still billed. Exits 1 unless that count is 0.
+      what is still billed. Exits 1 unless that count is 0, and exits 1
+      without a count when the provider cannot be asked.
 
   count   --run-dir DIR
-      Print how many machines of the run the provider still bills.
+      Print how many machines of the run the provider still bills. When the
+      provider cannot be asked (network, token, an answer that is not a
+      list), print no number and exit 1, naming the provider and the call.
 
 Example, the dry run on one computer (as .github/workflows/loadtest-dryrun.yml):
 
@@ -421,10 +424,14 @@ fetch_all() {
 	printf 'fetch: results in %s/results\n' "$RUN_DIR"
 }
 
+# billed_count STEP: set BILLED to how many machines of the run the provider
+# still bills. When the provider cannot be asked (network, token, an answer
+# that is not a list), the count is unknown: die, never report 0.
 billed_count() {
-	local n
-	n="$(provider_list "$RUN_ID" | grep -c . || true)"
-	printf '%s\n' "${n:-0}"
+	local out
+	out="$(provider_list "$RUN_ID")" ||
+		die "$PROVIDER: $1: listing the machines of run $RUN_ID failed, so how many are still billed is unknown. Check the provider's console."
+	BILLED="$(printf '%s\n' "$out" | grep -c . || true)"
 }
 
 cmd_down() {
@@ -440,14 +447,23 @@ cmd_down() {
 	fi
 	# Delete by what the provider bills under this run, not only by the
 	# machines file: a machine created just before a failure is caught too.
+	# If the provider cannot list them, delete what the machines file names;
+	# the count below then still fails, so nothing reads as done.
+	local listed
+	if ! listed="$(provider_list "$RUN_ID")"; then
+		log "$PROVIDER: listing the run's machines failed; deleting the ones in machines.tsv instead"
+		listed="$(machines 2>/dev/null | awk -F'\t' '{ print $2 "\t" $1 }' || true)"
+	fi
 	while IFS=$'\t' read -r id name; do
-		provider_delete "$id" || log "deleting $name ($id) failed"
-		log "deleted $name"
-	done < <(provider_list "$RUN_ID")
+		[[ -n "$id" ]] || continue
+		if provider_delete "$id"; then log "deleted $name"; else log "deleting $name ($id) failed"; fi
+	done <<<"$listed"
 	provider_cleanup "$RUN_ID" || log "firewall cleanup failed"
-	left="$(billed_count)"
-	# The watchdog is no longer needed (unless this is the watchdog).
-	if [[ -f "$RUN_DIR/watchdog.pid" ]]; then
+	billed_count "down, after deleting"
+	left="$BILLED"
+	# The watchdog is no longer needed once nothing is billed (unless this
+	# is the watchdog).
+	if [[ "$left" == 0 && -f "$RUN_DIR/watchdog.pid" ]]; then
 		local wd
 		wd="$(cat "$RUN_DIR/watchdog.pid")"
 		if [[ "$wd" != "$$" ]]; then kill "$wd" 2>/dev/null || true; fi
@@ -460,7 +476,8 @@ cmd_down() {
 cmd_count() {
 	parse_flags "$@"
 	load_run
-	printf '%s\n' "$(billed_count)"
+	billed_count count
+	printf '%s\n' "$BILLED"
 }
 
 case "${1:-}" in

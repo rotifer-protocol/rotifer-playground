@@ -19,10 +19,14 @@ cloud_check_token() {
 	command -v ssh >/dev/null && command -v scp >/dev/null || die "needs ssh and scp on PATH"
 }
 
-# cloud_api METHOD URL [JSON]: the response body on stdout; non-2xx fails
-# with the status and the API's error message (never the request headers).
+# cloud_api METHOD URL [JSON]: the response body on stdout; a network error
+# or a non-2xx answer fails, naming the provider, the call, the status and
+# the API's error message (never the request headers).
 cloud_api() {
-	local method="$1" url="$2" body="${3:-}" out status token
+	local method="$1" url="$2" body="${3:-}" out status token where
+	where="$PROVIDER_NAME: $method ${url%%\?*}"
+	[[ -n "${LOADTEST_TOKEN_FILE:-}" && -r "$LOADTEST_TOKEN_FILE" ]] ||
+		die "$where: set LOADTEST_TOKEN_FILE to a readable file holding the API token"
 	out="$(mktemp)"
 	token="$(tr -d '\r\n' <"$LOADTEST_TOKEN_FILE")"
 	if [[ -n "$body" ]]; then
@@ -34,11 +38,15 @@ cloud_api() {
 			-H @<(printf 'Authorization: Bearer %s\n' "$token") "$url")" || status=000
 	fi
 	token=
+	if [[ "$status" == 000 ]]; then
+		rm -f "$out"
+		die "$where: no answer (network error or timeout)"
+	fi
 	if [[ "$status" != 2* ]]; then
 		local msg
 		msg="$(jq -r '.error.message // .error // empty' "$out" 2>/dev/null | head -c 300)"
 		rm -f "$out"
-		die "$method ${url%%\?*} answered HTTP $status${msg:+: $msg}"
+		die "$where answered HTTP $status${msg:+: $msg}"
 	fi
 	cat "$out"
 	rm -f "$out"

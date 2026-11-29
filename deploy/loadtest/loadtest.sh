@@ -1,0 +1,505 @@
+#!/usr/bin/env bash
+# Orchestrates a B3/B4 load test (T-252): machines up, firewall, CLI, nodes,
+# publications, collection, machines down. One run lives in one directory
+# (--run-dir); every step reads it, so a step can be rerun after a failure.
+#
+# Usage: loadtest.sh <command> --run-dir DIR [flags]   (loadtest.sh --help)
+
+set -euo pipefail
+umask 077
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROVIDERS_DIR="$HERE/providers"
+NODE_HOST="$HERE/node-host.sh"
+NODES_MAX=10      # per machine: same-IP penalty P6 starts above 10 (outbound.rs)
+REMOTE_ROOT=lt    # under the machine's home: the nodes and node-host.sh
+REMOTE_OUT=lt-out # under the machine's home: what collection wrote
+
+usage() {
+	cat <<'EOF'
+loadtest.sh: run a Rotifer P2P load test on machines you rent, or locally.
+
+Every flag shown is required: nothing that opens machines has a default.
+Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
+(mode 600); nothing here prints it.
+
+  up      --run-dir DIR --provider local|hetzner|vultr --run-id ID
+          --bootstrap-machines B --workers W --ttl-minutes M
+          cloud only: --regions R1,R2,... --type T --image I --ssh-key-ref K
+                      --ssh-key-file PATH --operator-ip IP --port-from P --port-to Q
+          hetzner only: --max-machines N (what the account's shared vCPU
+                      limit leaves free, from the console's Limits page)
+      Refuses, before renting anything, a run bigger than the provider
+      allows (vultr: 49 machines; hetzner: --max-machines). Create B bootstrap and W worker machines (spread over the regions in
+      turn), then the firewall: P2P ports only between these machines, SSH
+      only from your IP. Starts a watchdog that runs `down` after M minutes;
+      each cloud machine also powers itself off then.
+
+  install --run-dir DIR (--cli PATH | --cli-version V --deploy-commit SHA --bootstrap-quota-bytes N)
+      local: use the CLI at PATH. cloud: workers get Node (pinned SHA-256)
+      and @rotifer/playground@V; bootstrap machines get deploy/p2p-server at
+      commit SHA, as the official nodes run it.
+
+  start   --run-dir DIR --nodes-per-machine N --first-port P --batch-size K --batch-pause S
+      Start N nodes (1..10) on every worker, K at a time, S seconds apart,
+      each bootstrapping from the bootstrap machines only.
+
+  run     --run-dir DIR --announcements A --interval-seconds S
+          --collect-seconds C --settle-seconds X
+      Publish A announcements, one every S seconds from a random node, look
+      each one up from a node on another machine, and collect every node
+      every C seconds; keep collecting X seconds after the last one.
+
+  fetch   --run-dir DIR
+      Copy every machine's results into DIR/results/<machine>/.
+
+  down    --run-dir DIR
+      fetch, stop the nodes, delete every machine of the run, then count
+      what is still billed. Exits 1 unless that count is 0, and exits 1
+      without a count when the provider cannot be asked.
+
+  count   --run-dir DIR
+      Print how many machines of the run the provider still bills. When the
+      provider cannot be asked (network, token, an answer that is not a
+      list), print no number and exit 1, naming the provider and the call.
+
+Example, the dry run on one computer (as .github/workflows/loadtest-dryrun.yml):
+
+  deploy/loadtest/loadtest.sh up --run-dir /tmp/lt --provider local --run-id dry1 \
+    --bootstrap-machines 1 --workers 1 --ttl-minutes 30
+  deploy/loadtest/loadtest.sh install --run-dir /tmp/lt --cli "$(command -v rotifer)"
+  deploy/loadtest/loadtest.sh start --run-dir /tmp/lt --nodes-per-machine 10 --first-port 19100 \
+    --batch-size 5 --batch-pause 2
+  deploy/loadtest/loadtest.sh run --run-dir /tmp/lt --announcements 20 --interval-seconds 3 \
+    --collect-seconds 5 --settle-seconds 20
+  deploy/loadtest/loadtest.sh down --run-dir /tmp/lt
+  node deploy/loadtest/analyze.mts --results /tmp/lt/results --out /tmp/lt/report
+
+Needs bash, curl, jq; cloud providers also ssh and scp.
+EOF
+}
+
+log() { printf 'loadtest.sh: %s\n' "$*" >&2; }
+die() {
+	printf 'loadtest.sh: %s\n' "$*" >&2
+	exit 1
+}
+
+now_ms() {
+	local ms
+	ms="$(date +%s%3N 2>/dev/null || true)"
+	if [[ "$ms" =~ ^[0-9]{13}$ ]]; then printf '%s\n' "$ms"; else node -e 'console.log(Date.now())'; fi
+}
+
+parse_flags() {
+	while (($#)); do
+		case "$1" in
+		-h | --help)
+			usage
+			exit 0
+			;;
+		--run-dir | --provider | --run-id | --bootstrap-machines | --workers | --ttl-minutes | --regions | --type | \
+			--image | --ssh-key-ref | --ssh-key-file | --operator-ip | --port-from | --port-to | --cli | --cli-version | \
+			--deploy-commit | --bootstrap-quota-bytes | --nodes-per-machine | --first-port | --batch-size | --batch-pause | \
+			--announcements | --interval-seconds | --collect-seconds | --settle-seconds | --at | --max-machines)
+			[[ $# -ge 2 && "$2" != --* ]] || die "$1 needs a value"
+			local name="${1#--}"
+			printf -v "FLAG_${name//-/_}" '%s' "$2"
+			shift 2
+			;;
+		*) die "unknown flag $1 (see --help)" ;;
+		esac
+	done
+}
+
+require() {
+	local f v
+	for f in "$@"; do
+		v="FLAG_${f//-/_}"
+		[[ -n "${!v:-}" ]] || die "missing --$f (see --help)"
+	done
+}
+
+require_int() { # require_int <flag> <min> <max>
+	local v="FLAG_${1//-/_}"
+	[[ "${!v}" =~ ^[0-9]+$ ]] || die "--$1 must be a whole number, got '${!v}'"
+	((${!v} >= $2 && ${!v} <= $3)) || die "--$1 must be between $2 and $3, got ${!v}"
+}
+
+need_tools() {
+	local t
+	for t in curl jq "$@"; do command -v "$t" >/dev/null 2>&1 || die "needs $t on PATH"; done
+}
+
+# The run's saved settings (DIR/run.env) and machines (DIR/machines.tsv).
+load_run() {
+	require run-dir
+	RUN_DIR="$(cd "$FLAG_run_dir" 2>/dev/null && pwd)" || die "no run directory $FLAG_run_dir (run up first)"
+	[[ -f "$RUN_DIR/run.env" ]] || die "$RUN_DIR has no run.env (run up first)"
+	# shellcheck source=/dev/null
+	source "$RUN_DIR/run.env"
+	load_provider "$PROVIDER"
+}
+
+load_provider() {
+	[[ "$1" =~ ^(local|hetzner|vultr)$ ]] || die "--provider must be local, hetzner or vultr, got '$1'"
+	# shellcheck source=/dev/null
+	source "$PROVIDERS_DIR/$1.sh"
+}
+
+machines() { # machines [role]: "name<TAB>id<TAB>ip<TAB>role" lines
+	[[ -f "$RUN_DIR/machines.tsv" ]] || die "$RUN_DIR has no machines.tsv (run up first)"
+	awk -F'\t' -v r="${1:-}" 'NR > 1 && (r == "" || $4 == r)' "$RUN_DIR/machines.tsv"
+}
+
+on() { # on <name> <ip> <script>
+	provider_exec "$2" "$1" "$3"
+}
+
+cmd_up() {
+	parse_flags "$@"
+	require run-dir provider run-id bootstrap-machines workers ttl-minutes
+	[[ "$FLAG_run_id" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || die "--run-id must be lowercase letters, digits and dashes (up to 31), got '$FLAG_run_id'"
+	require_int bootstrap-machines 1 2
+	require_int workers 1 100
+	require_int ttl-minutes 10 2880
+	load_provider "$FLAG_provider"
+	if [[ "$FLAG_provider" != local ]]; then
+		require regions type image ssh-key-ref ssh-key-file operator-ip port-from port-to
+		require_int port-from 1024 65000
+		require_int port-to 1024 65000
+		[[ "$FLAG_operator_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--operator-ip must be an IPv4 address"
+	fi
+	if [[ "$FLAG_provider" == hetzner ]]; then
+		# Hetzner caps an account's shared vCPUs, and a new account cannot
+		# raise the cap. What is free changes as servers come and go, so the
+		# operator reads it off the console and passes it; nothing guesses it.
+		[[ -n "${FLAG_max_machines:-}" ]] ||
+			die "missing --max-machines: how many more machines this Hetzner account may create (free shared vCPUs on the console's Limits page, divided by the type's vCPUs: a CX23 has 2)"
+		require_int max-machines 1 102
+		PROVIDER_MAX_MACHINES="$FLAG_max_machines"
+		PROVIDER_MAX_REASON="--max-machines: the account's free shared vCPUs, read off the Hetzner console's Limits page"
+	fi
+	need_tools
+	mkdir -p "$FLAG_run_dir"
+	RUN_DIR="$(cd "$FLAG_run_dir" && pwd)"
+	[[ ! -e "$RUN_DIR/machines.tsv" ]] || die "$RUN_DIR already has machines.tsv: one run per directory"
+	RUN_ID="$FLAG_run_id" TTL_MINUTES="$FLAG_ttl_minutes" IMAGE="${FLAG_image:-}" SSH_KEY_REF="${FLAG_ssh_key_ref:-}"
+	SSH_KEY_FILE="${FLAG_ssh_key_file:-}"
+	provider_check
+	# A provider can cap the run's size (Vultr: 50 firewall rules a group;
+	# Hetzner: the account's vCPU limit). Refuse before renting anything.
+	if [[ -n "${PROVIDER_MAX_MACHINES:-}" ]] && ((FLAG_bootstrap_machines + FLAG_workers > PROVIDER_MAX_MACHINES)); then
+		die "$FLAG_provider takes at most $PROVIDER_MAX_MACHINES machines per run ($PROVIDER_MAX_REASON); asked for $((FLAG_bootstrap_machines + FLAG_workers)). Nothing was rented."
+	fi
+	# Saved first, so `down` works even if creating fails halfway.
+	{
+		printf 'PROVIDER=%q\nRUN_ID=%q\nTTL_MINUTES=%q\nIMAGE=%q\nSSH_KEY_REF=%q\nSSH_KEY_FILE=%q\n' \
+			"$FLAG_provider" "$RUN_ID" "$TTL_MINUTES" "$IMAGE" "$SSH_KEY_REF" "$SSH_KEY_FILE"
+		printf 'PORT_FROM=%q\nPORT_TO=%q\n' "${FLAG_port_from:-}" "${FLAG_port_to:-}"
+		printf 'DEADLINE_MS=%q\n' "$(($(now_ms) + FLAG_ttl_minutes * 60000))"
+	} >"$RUN_DIR/run.env"
+	printf 'name\tid\tip\trole\tregion\n' >"$RUN_DIR/machines.tsv"
+	local regions=(local) i name role region line total=$((FLAG_bootstrap_machines + FLAG_workers))
+	if [[ -n "${FLAG_regions:-}" ]]; then IFS=, read -r -a regions <<<"$FLAG_regions"; fi
+	start_watchdog "$FLAG_ttl_minutes"
+	for ((i = 0; i < total; i++)); do
+		if ((i < FLAG_bootstrap_machines)); then
+			role=bootstrap name="$RUN_ID-b$((i + 1))"
+		else
+			role=worker name="$RUN_ID-w$((i - FLAG_bootstrap_machines + 1))"
+		fi
+		region="${regions[$((i % ${#regions[@]}))]}"
+		line="$(provider_create "$name" "$region" "${FLAG_type:-local}")"
+		printf '%s\t%s\t%s\t%s\n' "$name" "$line" "$role" "$region" >>"$RUN_DIR/machines.tsv"
+		log "created $name ($role, $region)"
+	done
+	local ips=()
+	local ip_line
+	while IFS= read -r ip_line; do ips+=("$ip_line"); done < <(machines | cut -f3)
+	provider_firewall "$RUN_ID" "${FLAG_port_from:-0}" "${FLAG_port_to:-0}" "${FLAG_operator_ip:-127.0.0.1}" "${ips[@]}"
+	printf 'up: %s machine(s) in %s; down by itself in %s minutes\n' "$total" "$RUN_DIR" "$FLAG_ttl_minutes"
+}
+
+# A background `down` at the deadline, independent of this shell: the last
+# line against forgotten machines (plan §2).
+start_watchdog() {
+	local deadline=$(($(date +%s) + $1 * 60))
+	# Short sleeps, so killing the watchdog leaves no long-lived child.
+	nohup bash -c 'while [ "$(date +%s)" -lt "$2" ]; do sleep 5; done; exec "$0" down --run-dir "$1"' \
+		"$HERE/loadtest.sh" "$RUN_DIR" "$deadline" >>"$RUN_DIR/watchdog.log" 2>&1 </dev/null &
+	printf '%s\n' "$!" >"$RUN_DIR/watchdog.pid"
+}
+
+cmd_install() {
+	parse_flags "$@"
+	load_run
+	local name id ip role script
+	if [[ "$PROVIDER" == local ]]; then
+		require cli
+		[[ -x "$FLAG_cli" ]] || die "--cli $FLAG_cli is not an executable file"
+		printf 'CLI=%q\n' "$(cd "$(dirname "$FLAG_cli")" && pwd)/$(basename "$FLAG_cli")" >>"$RUN_DIR/run.env"
+		while IFS=$'\t' read -r name id ip role _; do
+			on "$name" "$ip" "mkdir -p \"\$MACHINE_HOME/$REMOTE_ROOT\" && cp \"$NODE_HOST\" \"\$MACHINE_HOME/$REMOTE_ROOT/node-host.sh\""
+		done < <(machines)
+		printf 'install: local machines use %s\n' "$FLAG_cli"
+		return
+	fi
+	require cli-version deploy-commit bootstrap-quota-bytes
+	[[ "$FLAG_cli_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--cli-version must be x.y.z"
+	[[ "$FLAG_deploy_commit" =~ ^[0-9a-f]{40}$ ]] || die "--deploy-commit must be a full 40-hex commit SHA"
+	require_int bootstrap-quota-bytes 1 1000000000000000
+	printf 'CLI=/usr/local/bin/rotifer\n' >>"$RUN_DIR/run.env"
+	local node_version node_sha host_b64
+	node_version="$(sed -n 1p "$HERE/../p2p-server/node-version")"
+	node_sha="$(sed -n 2p "$HERE/../p2p-server/node-version")"
+	host_b64="$(base64 <"$NODE_HOST" | tr -d '\n')"
+	while IFS=$'\t' read -r name id ip role _; do
+		if [[ "$role" == worker ]]; then
+			script="set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq && apt-get install -y -qq curl jq xz-utils >/dev/null
+t=\$(mktemp -d); f=node-v$node_version-linux-x64.tar.xz
+curl -fsSL --proto '=https' -o \"\$t/\$f\" https://nodejs.org/dist/v$node_version/\$f
+echo '$node_sha  '\"\$t/\$f\" | sha256sum -c --quiet -
+mkdir -p /opt/node && tar -xJf \"\$t/\$f\" -C /opt/node --strip-components=1
+ln -sf /opt/node/bin/node /opt/node/bin/npm /usr/local/bin/
+/opt/node/bin/npm install -g --ignore-scripts @rotifer/playground@$FLAG_cli_version >/dev/null
+ln -sf /opt/node/bin/rotifer /usr/local/bin/rotifer
+[ \"\$(rotifer --version)\" = '$FLAG_cli_version' ]
+mkdir -p /root/$REMOTE_ROOT && echo '$host_b64' | base64 -d >/root/$REMOTE_ROOT/node-host.sh && chmod +x /root/$REMOTE_ROOT/node-host.sh"
+		else
+			script="set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+apt-get update -qq && apt-get install -y -qq git curl jq nftables >/dev/null
+rm -rf /root/rotifer-playground && mkdir /root/rotifer-playground && cd /root/rotifer-playground
+git init -q && git remote add origin https://github.com/rotifer-protocol/rotifer-playground.git
+git fetch -q --depth 1 origin $FLAG_deploy_commit && git checkout -q FETCH_HEAD
+cd deploy/p2p-server
+./install.sh >/dev/null 2>&1 || true
+sed -i -e 's|^ROTIFER_P2P_PUBLIC_IP=.*|ROTIFER_P2P_PUBLIC_IP=$ip|' -e 's|^ROTIFER_QUOTA_BYTES=.*|ROTIFER_QUOTA_BYTES=$FLAG_bootstrap_quota_bytes|' /etc/rotifer/p2p.env
+./install.sh"
+		fi
+		log "installing $name ($role)"
+		on "$name" "$ip" "$script" || die "install failed on $name"
+	done < <(machines)
+	printf 'install: done on every machine\n'
+}
+
+# The bootstrap addresses, one per line.
+bootstrap_addrs() {
+	local name id ip role addr
+	while IFS=$'\t' read -r name id ip role _; do
+		if [[ "$PROVIDER" == local ]]; then
+			addr="$(awk -F'\t' 'NR == 2 { print $6 }' "$RUN_DIR/machines/$name/$REMOTE_ROOT/nodes.tsv" 2>/dev/null || true)"
+		else
+			addr="$(on "$name" "$ip" "rotifer-node-status | sed -n 's/^Address: *//p'")"
+		fi
+		[[ "$addr" == /ip4/*/p2p/* ]] || die "no address for bootstrap machine $name yet"
+		printf '%s\n' "$addr"
+	done < <(machines bootstrap)
+}
+
+cmd_start() {
+	parse_flags "$@"
+	load_run
+	require nodes-per-machine first-port batch-size batch-pause
+	require_int nodes-per-machine 1 "$NODES_MAX"
+	require_int first-port 1024 65000
+	require_int batch-size 1 "$NODES_MAX"
+	require_int batch-pause 0 3600
+	[[ -n "${CLI:-}" ]] || die "run install first"
+	local name id ip role idx=0 port host
+	host=0.0.0.0
+	if [[ "$PROVIDER" == local ]]; then host=127.0.0.1; fi
+	if [[ "$PROVIDER" == local ]]; then
+		# Locally the bootstrap "machines" are one CLI node each, with no
+		# bootstrap of their own (in the cloud: deploy/p2p-server).
+		while IFS=$'\t' read -r name id ip role _; do
+			port=$((FLAG_first_port + idx * NODES_MAX))
+			on "$name" "$ip" "\"\$MACHINE_HOME/$REMOTE_ROOT/node-host.sh\" start --cli '$CLI' --root \"\$MACHINE_HOME/$REMOTE_ROOT\" \
+				--machine '$name' --count 1 --host $host --first-port $port --batch-size 1 --batch-pause 0 --no-bootstrap"
+			idx=$((idx + 1))
+		done < <(machines bootstrap)
+	fi
+	local addrs=() bflags=""
+	local addr_line
+	while IFS= read -r addr_line; do addrs+=("$addr_line"); done < <(bootstrap_addrs)
+	for a in "${addrs[@]}"; do bflags+=" --bootstrap '$a'"; done
+	while IFS=$'\t' read -r name id ip role _; do
+		if [[ "$PROVIDER" == local ]]; then
+			port=$((FLAG_first_port + idx * NODES_MAX))
+		else
+			port=$FLAG_first_port
+		fi
+		on "$name" "$ip" "\"\$MACHINE_HOME/$REMOTE_ROOT/node-host.sh\" start --cli '$CLI' --root \"\$MACHINE_HOME/$REMOTE_ROOT\" \
+			--machine '$name' --count $FLAG_nodes_per_machine --host $host --first-port $port \
+			--batch-size $FLAG_batch_size --batch-pause $FLAG_batch_pause $bflags"
+		idx=$((idx + 1))
+	done < <(machines worker)
+	printf 'start: nodes up on every worker\n'
+}
+
+# host_cmd <name> <ip> <node-host args...>: node-host.sh on that machine,
+# its results under the machine's REMOTE_OUT.
+host_cmd() {
+	local name="$1" ip="$2"
+	shift 2
+	local args="" a
+	for a in "$@"; do args+=" '$a'"; done
+	on "$name" "$ip" "\"\$MACHINE_HOME/$REMOTE_ROOT/node-host.sh\" $args --root \"\$MACHINE_HOME/$REMOTE_ROOT\" --machine '$name' --out \"\$MACHINE_HOME/$REMOTE_OUT\""
+}
+
+# One collection round: every node of every machine (bootstrap ones too
+# locally), plus each machine's clock against this one.
+collect_round() {
+	local name id ip role t0 t1 remote
+	while IFS=$'\t' read -r name id ip role _; do
+		if [[ "$PROVIDER" != local && "$role" == bootstrap ]]; then continue; fi
+		host_cmd "$name" "$ip" collect || log "collect failed on $name"
+		t0="$(now_ms)"
+		remote="$(on "$name" "$ip" "\"\$MACHINE_HOME/$REMOTE_ROOT/node-host.sh\" clock" || true)"
+		t1="$(now_ms)"
+		if [[ "$remote" =~ ^[0-9]{13}$ ]]; then
+			jq -nc --arg m "$name" --argjson t0 "$t0" --argjson t1 "$t1" --argjson r "$remote" \
+				'{machine: $m, localBeforeMs: $t0, localAfterMs: $t1, remoteMs: $r, offsetMs: ($r - (($t0 + $t1) / 2))}' \
+				>>"$RUN_DIR/clocks.jsonl"
+		fi
+	done < <(machines)
+}
+
+cmd_run() {
+	parse_flags "$@"
+	load_run
+	require announcements interval-seconds collect-seconds settle-seconds
+	require_int announcements 1 100000
+	require_int interval-seconds 1 86400
+	require_int collect-seconds 1 3600
+	require_int settle-seconds 0 86400
+	local workers=() nodes k=0 next_pub next_col end_ms now w name ip gene id out other
+	local worker_line
+	while IFS= read -r worker_line; do workers+=("$worker_line"); done < <(machines worker)
+	((${#workers[@]})) || die "no worker machines"
+	nodes="$(awk -F'\t' 'END { print NR - 1 }' "$RUN_DIR/machines/${workers[0]%%$'\t'*}/$REMOTE_ROOT/nodes.tsv" 2>/dev/null || echo 0)"
+	if [[ "$PROVIDER" != local ]]; then
+		IFS=$'\t' read -r name _ ip _ <<<"${workers[0]}"
+		nodes="$(on "$name" "$ip" "awk 'END { print NR - 1 }' \"\$MACHINE_HOME/$REMOTE_ROOT/nodes.tsv\"")"
+	fi
+	[[ "$nodes" =~ ^[0-9]+$ ]] && ((nodes > 0)) || die "no started nodes on the workers (run start first)"
+	next_pub="$(now_ms)"
+	next_col="$next_pub"
+	end_ms=0
+	while :; do
+		now="$(now_ms)"
+		if ((k < FLAG_announcements && now >= next_pub)); then
+			k=$((k + 1))
+			w="${workers[$((RANDOM % ${#workers[@]}))]}"
+			IFS=$'\t' read -r name _ ip _ <<<"$w"
+			gene="lt-$RUN_ID-$k"
+			host_cmd "$name" "$ip" announce --node "$((RANDOM % nodes + 1))" --gene "$gene" || log "announce $gene failed on $name"
+			# Look it up from another machine (or another node, with one worker).
+			other="${workers[$(((RANDOM % ${#workers[@]})))]}"
+			IFS=$'\t' read -r o_name _ o_ip _ <<<"$other"
+			id="$(on "$name" "$ip" "jq -r --arg g '$gene' 'select(.gene == \$g) | .geneId' \"\$MACHINE_HOME/$REMOTE_OUT/published.jsonl\" | tail -n 1" || true)"
+			if [[ "$id" =~ ^v2:[0-9a-f]{64}$ ]]; then
+				host_cmd "$o_name" "$o_ip" search --node "$((RANDOM % nodes + 1))" --gene-id "$id" || log "search $gene failed on $o_name"
+			fi
+			next_pub=$((next_pub + FLAG_interval_seconds * 1000))
+			if ((k == FLAG_announcements)); then end_ms=$(($(now_ms) + FLAG_settle_seconds * 1000)); fi
+		fi
+		if ((now >= next_col)); then
+			collect_round
+			next_col=$((now + FLAG_collect_seconds * 1000))
+		fi
+		if ((end_ms > 0 && $(now_ms) >= end_ms)); then
+			collect_round
+			break
+		fi
+		sleep 0.5
+	done
+	printf 'run: %s announcement(s) published, collection ended\n' "$k"
+}
+
+cmd_fetch() {
+	parse_flags "$@"
+	load_run
+	fetch_all
+}
+
+fetch_all() {
+	local name id ip role
+	mkdir -p "$RUN_DIR/results"
+	while IFS=$'\t' read -r name id ip role _; do
+		provider_fetch "$ip" "$name" "$REMOTE_OUT" "$RUN_DIR/results/$name" || log "fetch failed on $name"
+	done < <(machines)
+	if [[ -f "$RUN_DIR/clocks.jsonl" ]]; then cp "$RUN_DIR/clocks.jsonl" "$RUN_DIR/results/clocks.jsonl"; fi
+	cp "$RUN_DIR/machines.tsv" "$RUN_DIR/results/machines.tsv"
+	printf 'fetch: results in %s/results\n' "$RUN_DIR"
+}
+
+# billed_count STEP: set BILLED to how many machines of the run the provider
+# still bills. When the provider cannot be asked (network, token, an answer
+# that is not a list), the count is unknown: die, never report 0.
+billed_count() {
+	local out
+	out="$(provider_list "$RUN_ID")" ||
+		die "$PROVIDER: $1: listing the machines of run $RUN_ID failed, so how many are still billed is unknown. Check the provider's console."
+	BILLED="$(printf '%s\n' "$out" | grep -c . || true)"
+}
+
+cmd_down() {
+	parse_flags "$@"
+	load_run
+	if [[ -f "$RUN_DIR/machines.tsv" ]]; then fetch_all || log "fetch failed (deleting anyway)"; fi
+	local name id ip role left
+	if [[ -n "${CLI:-}" ]]; then
+		while IFS=$'\t' read -r name id ip role _; do
+			on "$name" "$ip" "[ ! -f \"\$MACHINE_HOME/$REMOTE_ROOT/nodes.tsv\" ] || \"\$MACHINE_HOME/$REMOTE_ROOT/node-host.sh\" stop --cli '$CLI' --root \"\$MACHINE_HOME/$REMOTE_ROOT\"" ||
+				log "stopping nodes on $name failed (deleting it anyway)"
+		done < <(machines 2>/dev/null || true)
+	fi
+	# Delete by what the provider bills under this run, not only by the
+	# machines file: a machine created just before a failure is caught too.
+	# If the provider cannot list them, delete what the machines file names;
+	# the count below then still fails, so nothing reads as done.
+	local listed
+	if ! listed="$(provider_list "$RUN_ID")"; then
+		log "$PROVIDER: listing the run's machines failed; deleting the ones in machines.tsv instead"
+		listed="$(machines 2>/dev/null | awk -F'\t' '{ print $2 "\t" $1 }' || true)"
+	fi
+	while IFS=$'\t' read -r id name; do
+		[[ -n "$id" ]] || continue
+		if provider_delete "$id"; then log "deleted $name"; else log "deleting $name ($id) failed"; fi
+	done <<<"$listed"
+	provider_cleanup "$RUN_ID" || log "firewall cleanup failed"
+	billed_count "down, after deleting"
+	left="$BILLED"
+	# The watchdog is no longer needed once nothing is billed (unless this
+	# is the watchdog).
+	if [[ "$left" == 0 && -f "$RUN_DIR/watchdog.pid" ]]; then
+		local wd
+		wd="$(cat "$RUN_DIR/watchdog.pid")"
+		if [[ "$wd" != "$$" ]]; then kill "$wd" 2>/dev/null || true; fi
+		rm -f "$RUN_DIR/watchdog.pid"
+	fi
+	printf 'down: machines still billed for run %s: %s\n' "$RUN_ID" "$left"
+	[[ "$left" == 0 ]] || die "$left machine(s) of run $RUN_ID are still billed: delete them in the provider's console now"
+}
+
+cmd_count() {
+	parse_flags "$@"
+	load_run
+	billed_count count
+	printf '%s\n' "$BILLED"
+}
+
+case "${1:-}" in
+up | install | start | run | fetch | down | count)
+	c="$1"
+	shift
+	"cmd_$c" "$@"
+	;;
+-h | --help | help) usage ;;
+"") die "missing command (see --help)" ;;
+*) die "unknown command $1 (see --help)" ;;
+esac

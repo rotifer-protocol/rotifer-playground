@@ -1,0 +1,173 @@
+/**
+ * deploy/loadtest/analyze.mts (T-252): hand-made records in, the plan §4
+ * numbers out. Every expected number below is worked out in its comment.
+ */
+import { describe, it, expect } from "vitest";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { analyze, cpuSeconds, percentile, slope, type Records } from "../../deploy/loadtest/analyze.mts";
+
+const ANALYZE = join(__dirname, "..", "..", "deploy", "loadtest", "analyze.mts");
+const G1 = `v2:${"1".repeat(64)}`;
+const G2 = `v2:${"2".repeat(64)}`;
+
+/**
+ * Machines m1 (clock right) and m2 (clock 1 s ahead). Nodes m1#1 (P1),
+ * m1#2 (P2), m2#1 (P3), all answering at 5 s and 60 s (their own clocks).
+ * G1 is published by m1#1 at 10 000; G2 by m2#1 at 20 000 on m2's clock,
+ * 19 000 on the orchestrator's.
+ */
+function records(): Records {
+  const up = (machine: string, node: number, peerId: string, skew: number, anns: Records["received"][0]["announcements"][]) =>
+    [5_000, 60_000].map((t, i) => ({ machine, node, peerId, t: t + skew, ok: true, announcements: anns[i] }));
+  return {
+    received: [
+      // m1#2 got G1 at 10 300 (delay 300); G2 never reached it.
+      ...up("m1", 2, "P2", 0, [[], [{ geneId: G1, publisher: "P1", receivedAtMs: 10_300 }]]),
+      // m2#1 got G1 at 11 800 on its clock = 10 800 (delay 800). The later
+      // sample shows a later time too: the earliest one counts.
+      ...up("m2", 1, "P3", 1_000, [
+        [{ geneId: G1, publisher: "P1", receivedAtMs: 11_800 }],
+        [{ geneId: G1, publisher: "P1", receivedAtMs: 12_500 }],
+      ]),
+      // m1#1 got G2 at 19 400 (delay 400). An entry without receivedAtMs
+      // (an older addon) is not counted as an arrival.
+      ...up("m1", 1, "P1", 0, [[], [{ geneId: G2, publisher: "P3", receivedAtMs: 19_400 }, { geneId: G1, publisher: "PX" }]]),
+    ],
+    published: [
+      { machine: "m1", node: 1, peerId: "P1", gene: "g1", geneId: G1, publishedAtMs: 10_000 },
+      { machine: "m2", node: 1, peerId: "P3", gene: "g2", geneId: G2, publishedAtMs: 20_000 },
+    ],
+    status: [
+      // m1#1: 20 MB → 25 MB over one hour (slope 5 MB/h); CPU 3 s in 3600 s (0.083 %).
+      { machine: "m1", node: 1, t: 0, ok: true, rssKb: 20_480, cpuSeconds: "00:00:01", connections: { inbound: 3, outbound: 4 } },
+      { machine: "m1", node: 1, t: 3_600_000, ok: true, rssKb: 25_600, cpuSeconds: "00:00:04", connections: { inbound: 3, outbound: 4 } },
+      // m1#2: CPU 36 s in 3600 s (1 %).
+      { machine: "m1", node: 2, t: 0, ok: true, rssKb: 10_240, cpuSeconds: 10, connections: { inbound: 1, outbound: 1 } },
+      { machine: "m1", node: 2, t: 3_600_000, ok: true, rssKb: 10_240, cpuSeconds: 46, connections: { inbound: 1, outbound: 1 } },
+      // m2#1: 110 connections, then down at its last sample.
+      { machine: "m2", node: 1, t: 0, ok: true, rssKb: 30_720, cpuSeconds: 0, connections: { inbound: 60, outbound: 50 } },
+      { machine: "m2", node: 1, t: 3_600_000, ok: false },
+    ],
+    // m1: 200 KB in 10 s over 2 nodes = 10 KB/s per node.
+    host: [
+      { machine: "m1", t: 0, rxBytes: 0, txBytes: 0, nodes: 2 },
+      { machine: "m1", t: 10_000, rxBytes: 102_400, txBytes: 102_400, nodes: 2 },
+    ],
+    search: [
+      { machine: "m1", node: 2, geneId: G2, latencyMs: 500, found: true },
+      { machine: "m2", node: 1, geneId: G1, latencyMs: 1_500, found: true },
+      { machine: "m1", node: 1, geneId: G2, latencyMs: 3_000, found: false },
+    ],
+    clocks: [
+      { machine: "m1", offsetMs: 0 },
+      { machine: "m2", offsetMs: 900 },
+      { machine: "m2", offsetMs: 1_000 },
+      { machine: "m2", offsetMs: 1_100 },
+    ],
+  };
+}
+
+describe("loadtest analyze", () => {
+  it("nearest-rank percentiles, slopes and ps CPU times", () => {
+    expect(percentile([], 90)).toBeNull();
+    expect(percentile([300, 800, 400], 90)).toBe(800); // rank ceil(2.7) = 3
+    expect(percentile([1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 90)).toBe(9); // rank 9
+    expect(percentile([500, 1_500], 50)).toBe(500); // rank 1
+    expect(slope([[0, 20], [1, 25]])).toBe(5);
+    expect(slope([[0, 1]])).toBeNull();
+    expect(cpuSeconds("12")).toBe(12);
+    expect(cpuSeconds("01:02:03")).toBe(3_723);
+    expect(cpuSeconds("2-00:00:01")).toBe(172_801);
+    expect(cpuSeconds("junk")).toBeNull();
+  });
+
+  it("computes every §4 number from the records", () => {
+    const rep = analyze(records(), "dry run");
+    expect(rep.note).toBe("dry run");
+    expect(rep.clocks).toEqual({ m1: 0, m2: 1_000 });
+    expect(rep.nodes).toBe(3);
+    expect(rep.announcements).toBe(2);
+    // 2 announcements × 2 other nodes = 4 pairs; delays 300, 800, 400; G2 at m1#2 missing.
+    expect(rep.broadcast).toMatchObject({
+      pairsExpected: 4,
+      pairsReceived: 3,
+      missing: 1,
+      missingRatio: 0.25,
+      p90Ms: 800,
+      maxMs: 800,
+      pass: false,
+      bufferFullSamples: 0,
+    });
+    expect(rep.memory).toMatchObject({ maxMB: 30, maxSlopeMBPerHour: 5, pass: true });
+    // CPU over each node's run: 0.083 % and 1 % (m2#1 has one ok sample): median rank 1 = 0.08.
+    expect(rep.cpu).toMatchObject({ medianPercent: 0.08, maxPercent: 1, pass: true });
+    expect(rep.bandwidth).toMatchObject({ medianKBps: 10, maxKBps: 10, pass: false });
+    expect(rep.connections).toMatchObject({ max: 110, pass: false });
+    expect(rep.search).toMatchObject({ count: 3, found: 2, successRate: 0.6667, p50Ms: 500, pass: true });
+    expect(rep.crashes).toEqual({ nodesDown: ["m2#1"], failedSamples: 1 });
+  });
+
+  it("takes CPU over each node's whole run, since ps counts whole seconds", () => {
+    // One node sampled every 5 s; ps says 0,0,0,1,1,1,2 s. Per interval that
+    // is 0 or 20 % (median 0); over the 30 s it is 2 / 30 = 6.67 %.
+    const r = records();
+    r.status = [0, 0, 0, 1, 1, 1, 2].map((cpu, i) => ({
+      machine: "m1", node: 1, t: i * 5_000, ok: true, rssKb: 10_240, cpuSeconds: cpu, connections: { inbound: 1, outbound: 1 },
+    }));
+    expect(analyze(r).cpu).toMatchObject({ medianPercent: 6.67, maxPercent: 6.67 });
+  });
+
+  it("does not expect an announcement at a node that was not up when it was published", () => {
+    const r = records();
+    // m2#1 answers only from 30 s on: G1 (10 s) is not expected there.
+    r.received = r.received.filter((s) => !(s.machine === "m2" && s.t < 30_000));
+    const rep = analyze(r);
+    expect(rep.broadcast).toMatchObject({ pairsExpected: 3, pairsReceived: 2, missing: 1, p90Ms: 400 });
+  });
+
+  it("counts samples whose /received list is full (1024), where arrivals could be lost", () => {
+    const r = records();
+    r.received[0].announcements = Array.from({ length: 1024 }, (_, i) => ({ geneId: `v2:${i}`, publisher: "PZ", receivedAtMs: 1 }));
+    expect(analyze(r).broadcast.bufferFullSamples).toBe(1);
+  });
+
+  it("reads a results directory and writes report.json and report.md, with the note on top", () => {
+    const dir = mkdtempSync(join(tmpdir(), "lt-analyze-"));
+    try {
+      const r = records();
+      const results = join(dir, "results");
+      for (const m of ["m1", "m2"]) {
+        mkdirSync(join(results, m), { recursive: true });
+        const lines = <T extends { machine: string }>(xs: T[]) =>
+          xs.filter((x) => x.machine === m).map((x) => JSON.stringify(x) + "\n").join("");
+        writeFileSync(join(results, m, "received.jsonl"), lines(r.received));
+        writeFileSync(join(results, m, "status.jsonl"), lines(r.status));
+        writeFileSync(join(results, m, "host.jsonl"), lines(r.host));
+        writeFileSync(join(results, m, "published.jsonl"), lines(r.published));
+        writeFileSync(join(results, m, "search.jsonl"), lines(r.search));
+      }
+      writeFileSync(join(results, "clocks.jsonl"), r.clocks.map((c) => JSON.stringify(c) + "\n").join(""));
+      const out = join(dir, "report");
+      const run = spawnSync("node", [ANALYZE, "--results", results, "--out", out, "--note", "Dry run: tools only."], {
+        encoding: "utf-8",
+      });
+      expect(run.status, run.stderr).toBe(0);
+      const rep = JSON.parse(readFileSync(join(out, "report.json"), "utf-8"));
+      expect(rep.broadcast).toMatchObject({ p90Ms: 800, missing: 1, pairsExpected: 4 });
+      const md = readFileSync(join(out, "report.md"), "utf-8");
+      expect(md.split("\n")[2]).toBe("> Dry run: tools only.");
+      expect(md).toContain("| Broadcast, arrival − publication, P90 | 800 ms (max 800 ms) | < 5000 ms, none missing | OVER |");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to run with a flag missing, naming it", () => {
+    const run = spawnSync("node", [ANALYZE, "--out", "/tmp/never-written"], { encoding: "utf-8" });
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain("missing --results");
+  });
+});

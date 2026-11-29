@@ -1,0 +1,146 @@
+# P2P load test (B3/B4)
+
+Tools to start many Rotifer P2P nodes on rented machines (or on one
+computer), publish announcements, sample every node, and compute the numbers
+the B3/B4 acceptance asks for against the budgets of RFC §9.1. Made for
+T-252; the plan is in the team drafts (`T-252-b3-b4-loadtest-plan.md`).
+
+The tools rent nothing by themselves until you run `up` with a cloud
+provider **and** a token file. Renting machines costs money: a cloud run needs
+the owner's approval first.
+
+| File | What it does |
+|---|---|
+| `loadtest.sh` | The orchestrator: `up`, `install`, `start`, `run`, `fetch`, `down`, `count` |
+| `node-host.sh` | Runs on each machine: starts ≤ 10 nodes (own HOME, own port), samples them, announces, searches, stops |
+| `analyze.mts` | Reads the collected records, writes `report.json` and `report.md` |
+| `providers/local.sh` | "Machines" are directories on this computer, every address 127.0.0.1 |
+| `providers/hetzner.sh`, `providers/vultr.sh` | Cloud providers (not yet run against the real APIs) |
+| `providers/common-cloud.sh` | Token-file check, API calls, SSH, the power-off timer |
+
+`--help` on each script lists every command and flag; every flag that opens
+machines or starts nodes is required, and a missing one stops the script
+with its name. Nothing asks for confirmation.
+
+## Dry run on one computer
+
+`.github/workflows/loadtest-dryrun.yml` (manual: Actions → "Load-test dry
+run") does this on a runner: 1 bootstrap node and 10 nodes on 127.0.0.1,
+dialling only each other; 20 announcements; collection; analysis; the report
+in the job summary and as an artifact. **The dry run checks the tools only.
+It is not the B3/B4 acceptance run**, and its report says so on top.
+
+By hand, from the repository root, with a `rotifer` built from this
+checkout (the addon must have `receivedAtMs`, T-252):
+
+```bash
+deploy/loadtest/loadtest.sh up --run-dir /tmp/lt --provider local --run-id dry1 --bootstrap-machines 1 --workers 1 --ttl-minutes 30
+deploy/loadtest/loadtest.sh install --run-dir /tmp/lt --cli "$(command -v rotifer)"
+deploy/loadtest/loadtest.sh start --run-dir /tmp/lt --nodes-per-machine 10 --first-port 19100 --batch-size 5 --batch-pause 2
+deploy/loadtest/loadtest.sh run --run-dir /tmp/lt --announcements 20 --interval-seconds 3 --collect-seconds 5 --settle-seconds 20
+deploy/loadtest/loadtest.sh down --run-dir /tmp/lt
+node deploy/loadtest/analyze.mts --results /tmp/lt/results --out /tmp/lt/report
+```
+
+Needs bash (3.2 is enough), curl, jq, ps and Node 22.18 or later.
+
+## Cloud run
+
+Only after the owner has approved the spend. You need:
+
+- an API token in a file only you can read (`chmod 600`), its path in
+  `LOADTEST_TOKEN_FILE`. The scripts read it from there, send it only in the
+  `Authorization` header, and never print it. Use a token scoped to this
+  project, and revoke it after the run;
+- an SSH key the provider knows (`--ssh-key-ref`) and its private file
+  (`--ssh-key-file`);
+- your public IP (`--operator-ip`): the firewall lets SSH in only from it, and
+  the P2P ports only between the run's machines.
+
+```bash
+export LOADTEST_TOKEN_FILE=~/.config/rotifer-loadtest/hetzner.token
+deploy/loadtest/loadtest.sh up --run-dir ./runs/b3-1 --provider hetzner --run-id b3-1 \
+  --bootstrap-machines 1 --workers 1 --ttl-minutes 180 --regions fsn1,hel1 --type cx23 \
+  --image ubuntu-24.04 --ssh-key-ref loadtest --ssh-key-file ~/.ssh/loadtest \
+  --operator-ip 203.0.113.7 --port-from 19000 --port-to 19200 --max-machines 2
+deploy/loadtest/loadtest.sh install --run-dir ./runs/b3-1 --cli-version 0.40.0 \
+  --deploy-commit <sha> --bootstrap-quota-bytes 1073741824
+```
+
+then `start`, `run` and `down` as in the dry run. A Vultr run takes at most
+49 machines: its firewall group holds 50 rules, one per machine plus SSH.
+`up` refuses a bigger run before renting anything.
+
+A Hetzner account caps its shared vCPUs (console → Limits), and a new
+account cannot raise the cap. `--max-machines` is required for Hetzner: the
+free shared vCPUs divided by the type's vCPUs (a CX23 has 2). `up` refuses a
+bigger run before renting anything. The number changes as servers come and
+go, so read it off the console before each run. Workers get Node (pinned by
+SHA-256, `../p2p-server/node-version`) and `@rotifer/playground@<version>`;
+bootstrap machines get `deploy/p2p-server` at `--deploy-commit`, the way the
+official nodes run. The run never dials the official public nodes.
+
+**Stopping the bill.** `down` deletes every machine the provider lists under
+the run's label or tag, deletes the firewall, then counts what is still
+billed and exits 1 unless that is 0. `count` prints that number at any time.
+When the provider cannot be asked (no network, the token refused, an answer
+that is not a list), both exit 1 without a number and name the provider and
+the call: an unknown count is never reported as 0.
+`up` also starts a local watchdog that runs `down` when `--ttl-minutes` is
+over, and every machine powers itself off then. A powered-off machine is
+still billed (Vultr bills it in full), so the watchdog and `down` are what
+stop the bill, not the power-off: keep the computer that ran `up` awake, or
+run `down` yourself. Deleting from the machine itself would need the token
+on it, so it is not done.
+
+## How collection works
+
+Each node keeps the last 1024 accepted announcements in `/received`
+(`MAX_RECEIVED_MESSAGES`, `crates/rotifer-core/src/p2p/node.rs`); older ones
+are dropped. So `run` samples every node every `--collect-seconds` and keeps
+every sample; `analyze.mts` takes, for each (receiving node, gene ID,
+publisher), the earliest `receivedAtMs` seen in any sample. Keep
+`announcements per collect interval` far below 1024; the report counts
+samples whose list was full (`bufferFullSamples`), where an arrival could
+have been lost.
+
+`receivedAtMs` is the receiving node's clock and `publishedAtMs` the
+publishing machine's. `run` reads every machine's clock against the
+orchestrator's at each round (`clocks.jsonl`) and the analysis subtracts each
+machine's median offset.
+
+An announcement counts as expected at a node only if that node answered a
+sample before and after it was published; a node that was down then is not
+counted as missing it.
+
+## What the report computes
+
+| Number | From | Budget (RFC §9.1) |
+|---|---|---|
+| Broadcast delay P90 and max, missing ratio | arrival − publication, per (node, announcement) | P90 < 5 s, none missing |
+| Search P50 and success rate | `search.jsonl` (`POST /search` latency) | P50 < 2 s |
+| Memory max and growth (MB/h) | RSS from `ps` of each node's daemon process (Node.js and the native node together) | < 50 MB |
+| CPU, median and max over nodes | CPU time over each node's whole run, from `/proc/<pid>/stat` on Linux (clock ticks); `ps` elsewhere counts whole seconds only | < 2 % |
+| Bandwidth per node | machine byte counters (`/proc/net/dev`) ÷ nodes on it | < 10 KB/s |
+| Connections max | `status --json` inbound + outbound | ≤ 100 |
+| Nodes down, failed samples | samples a node did not answer | — |
+
+On one machine ≤ 10 nodes: each node then sees at most 10 peers on one IP,
+the gossipsub P6 threshold (`crates/rotifer-core/src/p2p/outbound.rs`).
+Bandwidth from the machine counters includes SSH and everything else on it,
+so it is an upper bound. The counters leave out the loopback interface: in
+the dry run, where every node talks over 127.0.0.1, the bandwidth number does
+not measure the nodes at all (and without `/proc/net/dev`, on macOS, it is 0).
+
+## Adding a provider
+
+A provider is a file in `providers/` that defines the functions listed at the
+top of `providers/local.sh` (`provider_check`, `provider_create`,
+`provider_firewall`, `provider_list`, `provider_delete`, `provider_cleanup`,
+`provider_exec`, `provider_fetch`). `provider_list` must find every billed
+machine of a run by its label or tag alone, so `down` can delete them even
+when `machines.tsv` is lost.
+
+Tests: `tests/unit/loadtest-analyze.test.ts` (hand-made records in, numbers
+out) and `tests/unit/loadtest-scripts.test.ts` (flags, the token check, and
+`up` → `count` → `down` with the local provider).

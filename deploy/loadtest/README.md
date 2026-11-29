@@ -121,8 +121,8 @@ verdict in `report.md` reads "clock not trusted". The dry run, where every
 node shares one runner's clock, fails on it.
 
 The scripts read the wall clock from bash 5's `EPOCHREALTIME` (or `node`
-without it), not from `date +%s%3N`: uutils coreutils' `date`, Ubuntu's
-since 25.10, drops the leading zeros of `%N` before cutting it to 3 digits,
+without it), not from `date +%s%3N`: uutils coreutils' `date` (0.10.0 on the
+CI runners) drops the leading zeros of `%N` before cutting it to 3 digits,
 so in the first 100 ms of each second it reads 100–900 ms ahead.
 
 An announcement counts as expected at a node only if that node answered a

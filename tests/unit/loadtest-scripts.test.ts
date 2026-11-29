@@ -139,7 +139,7 @@ describe("loadtest scripts", () => {
   });
 
   it("read the wall clock without date, whose %3N reads ahead on uutils coreutils", () => {
-    // uutils' date (Ubuntu's, and the CI runners') drops the leading zeros of
+    // uutils' date (0.10.0 on the CI runners) drops the leading zeros of
     // %N before cutting it to 3 digits: .022 s comes out as .224. A date on
     // PATH that answers a wrong 13-digit time stands in for it; every time
     // the scripts record must still fall between two reads of this clock.

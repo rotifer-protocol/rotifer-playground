@@ -109,6 +109,16 @@ publishing machine's. `run` reads every machine's clock against the
 orchestrator's at each round (`clocks.jsonl`) and the analysis subtracts each
 machine's median offset.
 
+An arrival earlier than its publication, after that correction, is a clock
+error, not a fast delivery. The report counts these arrivals
+(`clockCheck.arrivalsBeforePublication`) and leaves them out of the P90 and
+the max. It also counts reading pairs on one machine whose second reading
+is the earlier one (`clockCheck.backwardReadings`): a publish answered
+before it was sent, a negative search time, a clock sample whose "after" is
+before its "before". Negative search times are left out of the search P50.
+If either count is above 0, `clockCheck.trusted` is false and the broadcast
+verdict in `report.md` reads "clock not trusted".
+
 An announcement counts as expected at a node only if that node answered a
 sample before and after it was published; a node that was down then is not
 counted as missing it.

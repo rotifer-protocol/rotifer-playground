@@ -4,10 +4,10 @@
  */
 import { describe, it, expect } from "vitest";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { analyze, cpuSeconds, percentile, slope, type Records } from "../../deploy/loadtest/analyze.mts";
+import { analyze, cpuSeconds, markdown, percentile, slope, type Records } from "../../deploy/loadtest/analyze.mts";
 
 const ANALYZE = join(__dirname, "..", "..", "deploy", "loadtest", "analyze.mts");
 const G1 = `v2:${"1".repeat(64)}`;
@@ -68,6 +68,21 @@ function records(): Records {
       { machine: "m2", offsetMs: 1_100 },
     ],
   };
+}
+
+/** Writes records the way `loadtest.sh fetch` lays them out. */
+function writeResults(results: string, r: Records): void {
+  for (const m of ["m1", "m2"]) {
+    mkdirSync(join(results, m), { recursive: true });
+    const lines = <T extends { machine: string }>(xs: T[]) =>
+      xs.filter((x) => x.machine === m).map((x) => JSON.stringify(x) + "\n").join("");
+    writeFileSync(join(results, m, "received.jsonl"), lines(r.received));
+    writeFileSync(join(results, m, "status.jsonl"), lines(r.status));
+    writeFileSync(join(results, m, "host.jsonl"), lines(r.host));
+    writeFileSync(join(results, m, "published.jsonl"), lines(r.published));
+    writeFileSync(join(results, m, "search.jsonl"), lines(r.search));
+  }
+  writeFileSync(join(results, "clocks.jsonl"), r.clocks.map((c) => JSON.stringify(c) + "\n").join(""));
 }
 
 describe("loadtest analyze", () => {
@@ -137,19 +152,8 @@ describe("loadtest analyze", () => {
   it("reads a results directory and writes report.json and report.md, with the note on top", () => {
     const dir = mkdtempSync(join(tmpdir(), "lt-analyze-"));
     try {
-      const r = records();
       const results = join(dir, "results");
-      for (const m of ["m1", "m2"]) {
-        mkdirSync(join(results, m), { recursive: true });
-        const lines = <T extends { machine: string }>(xs: T[]) =>
-          xs.filter((x) => x.machine === m).map((x) => JSON.stringify(x) + "\n").join("");
-        writeFileSync(join(results, m, "received.jsonl"), lines(r.received));
-        writeFileSync(join(results, m, "status.jsonl"), lines(r.status));
-        writeFileSync(join(results, m, "host.jsonl"), lines(r.host));
-        writeFileSync(join(results, m, "published.jsonl"), lines(r.published));
-        writeFileSync(join(results, m, "search.jsonl"), lines(r.search));
-      }
-      writeFileSync(join(results, "clocks.jsonl"), r.clocks.map((c) => JSON.stringify(c) + "\n").join(""));
+      writeResults(results, records());
       const out = join(dir, "report");
       const run = spawnSync("node", [ANALYZE, "--results", results, "--out", out, "--note", "Dry run: tools only."], {
         encoding: "utf-8",
@@ -160,6 +164,88 @@ describe("loadtest analyze", () => {
       const md = readFileSync(join(out, "report.md"), "utf-8");
       expect(md.split("\n")[2]).toBe("> Dry run: tools only.");
       expect(md).toContain("| Broadcast, arrival − publication, P90 | 800 ms (max 800 ms) | < 5000 ms, none missing | OVER |");
+      expect(md).toContain("Clock check: 0 arrival(s) earlier than their publication");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("counts arrivals earlier than their publication and leaves them out of P90", () => {
+    // Every arrival before its publication (orchestrator's clock): m1#2 got
+    // G1 at 9 700 (−300); m2#1 at 10 800 on its clock = 9 800 (−200); m1#1
+    // got G2 at 18 600 (−400). Taken as delays they would make P90 −200 and
+    // the run look fast; they are clock errors, so there is no P90 at all.
+    const r = records();
+    r.received[1].announcements = [{ geneId: G1, publisher: "P1", receivedAtMs: 9_700 }];
+    r.received[2].announcements = [{ geneId: G1, publisher: "P1", receivedAtMs: 10_800 }];
+    r.received[5].announcements = [{ geneId: G2, publisher: "P3", receivedAtMs: 18_600 }];
+    const rep = analyze(r);
+    expect(rep.broadcast).toMatchObject({ pairsExpected: 4, pairsReceived: 3, missing: 1, p90Ms: null, maxMs: null, pass: null });
+    expect(rep.clockCheck).toMatchObject({ arrivalsBeforePublication: 3, mostNegativeMs: -400, trusted: false });
+  });
+
+  it("keeps the other arrivals' P90 when one arrival is earlier than its publication", () => {
+    // m1#2 now gets G2 too, at 18 700 = −300: one pair more received, none
+    // missing, P90 still over 300, 800, 400.
+    const r = records();
+    r.received[1].announcements = [
+      { geneId: G1, publisher: "P1", receivedAtMs: 10_300 },
+      { geneId: G2, publisher: "P3", receivedAtMs: 18_700 },
+    ];
+    const rep = analyze(r);
+    expect(rep.broadcast).toMatchObject({ pairsReceived: 4, missing: 0, p90Ms: 800, maxMs: 800 });
+    expect(rep.clockCheck).toMatchObject({ arrivalsBeforePublication: 1, mostNegativeMs: -300, trusted: false });
+  });
+
+  it("counts same-machine readings that went backwards, and keeps negative search times out of P50", () => {
+    // Each pair is two readings of one machine's clock, the second taken
+    // after the first: a publish answered 54 ms before it was sent, a search
+    // that took −54 ms, a clock sample whose "after" is before its "before".
+    const r = records();
+    r.published[0].answeredAtMs = 9_946;
+    r.published[1].answeredAtMs = 20_100;
+    r.search = [
+      { machine: "m1", node: 2, geneId: G2, latencyMs: -54, found: true },
+      { machine: "m2", node: 1, geneId: G1, latencyMs: 500, found: true },
+    ];
+    r.clocks.push({ machine: "m1", offsetMs: 0, localBeforeMs: 100, localAfterMs: 50 });
+    const rep = analyze(r);
+    expect(rep.clockCheck).toMatchObject({ arrivalsBeforePublication: 0, backwardReadings: 3, trusted: false });
+    // Found searches: −54 is not a latency, so P50 is over [500] only.
+    expect(rep.search).toMatchObject({ count: 2, found: 2, p50Ms: 500 });
+    expect(analyze(records()).clockCheck).toEqual({
+      arrivalsBeforePublication: 0,
+      mostNegativeMs: null,
+      backwardReadings: 0,
+      trusted: true,
+    });
+  });
+
+  it("says in report.md when the clock is not trusted", () => {
+    const r = records();
+    r.received[1].announcements = [
+      { geneId: G1, publisher: "P1", receivedAtMs: 10_300 },
+      { geneId: G2, publisher: "P3", receivedAtMs: 18_700 },
+    ];
+    const md = markdown(analyze(r));
+    expect(md).toContain("| Broadcast, arrival − publication, P90 | 800 ms (max 800 ms) | < 5000 ms, none missing | within, clock not trusted |");
+    expect(md).toContain("Clock check: 1 arrival(s) earlier than their publication (most −300 ms), left out of P90 and max");
+  });
+
+  it("writes its reports when called through a symlinked path", () => {
+    // macOS /tmp is a symlink to /private/tmp. Node runs the real file, so
+    // import.meta.url and argv[1] spell the path differently; the entry
+    // check must still see that this file is the one being run.
+    const dir = mkdtempSync(join(tmpdir(), "lt-analyze-link-"));
+    try {
+      const results = join(dir, "results");
+      writeResults(results, records());
+      const link = join(dir, "link");
+      symlinkSync(join(__dirname, "..", "..", "deploy", "loadtest"), link);
+      const out = join(dir, "report");
+      const run = spawnSync("node", [join(link, "analyze.mts"), "--results", results, "--out", out], { encoding: "utf-8" });
+      expect(run.status, run.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(join(out, "report.json"), "utf-8")).broadcast.p90Ms).toBe(800);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

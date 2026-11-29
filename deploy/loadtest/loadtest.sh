@@ -27,22 +27,27 @@ Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
           --bootstrap-machines B --workers W --ttl-minutes M
           cloud only: --regions R1,R2,... --type T --image I --ssh-key-ref K
                       --ssh-key-file PATH --operator-ip IP --port-from P --port-to Q
+                      --bootstrap-port N (inside P..Q: the port the bootstrap
+                      machines' node listens on)
           hetzner only: --max-machines N (what the account's shared vCPU
                       limit leaves free, from the console's Limits page)
       Refuses, before renting anything, a run bigger than the provider
-      allows (vultr: 49 machines; hetzner: --max-machines). Create B bootstrap and W worker machines (spread over the regions in
-      turn), then the firewall: P2P ports only between these machines, SSH
-      only from your IP. Starts a watchdog that runs `down` after M minutes;
-      each cloud machine also powers itself off then.
+      allows (vultr: 49 machines; hetzner: --max-machines), or a bootstrap
+      port outside P..Q. Create B bootstrap and W worker machines (spread
+      over the regions in turn), then the firewall: ports P..Q only between
+      these machines, SSH only from your IP. Starts a watchdog that runs
+      `down` after M minutes; each cloud machine also powers itself off then.
 
   install --run-dir DIR (--cli PATH | --cli-version V --deploy-commit SHA --bootstrap-quota-bytes N)
-      local: use the CLI at PATH. cloud: workers get Node (pinned SHA-256)
-      and @rotifer/playground@V; bootstrap machines get deploy/p2p-server at
-      commit SHA, as the official nodes run it.
+      local: use the CLI at PATH. cloud: first waits until every machine
+      answers SSH (up to 10 minutes); workers get Node (pinned SHA-256) and
+      @rotifer/playground@V; bootstrap machines get deploy/p2p-server at
+      commit SHA, as the official nodes run it, listening on --bootstrap-port.
 
   start   --run-dir DIR --nodes-per-machine N --first-port P --batch-size K --batch-pause S
       Start N nodes (1..10) on every worker, K at a time, S seconds apart,
-      each bootstrapping from the bootstrap machines only.
+      each bootstrapping from the bootstrap machines only. cloud: the ports
+      P..P+N-1 and the bootstrap addresses must be inside up's P..Q.
 
   run     --run-dir DIR --announcements A --interval-seconds S
           --collect-seconds C --settle-seconds X
@@ -51,7 +56,8 @@ Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
       every C seconds; keep collecting X seconds after the last one.
 
   fetch   --run-dir DIR
-      Copy every machine's results into DIR/results/<machine>/.
+      Copy every worker's results into DIR/results/<machine>/ (cloud
+      bootstrap machines run deploy/p2p-server and collect nothing).
 
   down    --run-dir DIR
       fetch, stop the nodes, delete every machine of the run, then count
@@ -75,7 +81,9 @@ Example, the dry run on one computer (as .github/workflows/loadtest-dryrun.yml):
   deploy/loadtest/loadtest.sh down --run-dir /tmp/lt
   node deploy/loadtest/analyze.mts --results /tmp/lt/results --out /tmp/lt/report
 
-Needs bash, curl, jq; cloud providers also ssh and scp.
+Needs bash, curl, jq; cloud providers also ssh and scp. SSH uses the run's
+own DIR/known_hosts (cloud addresses get reused by new machines) and one
+connection per machine.
 EOF
 }
 
@@ -110,7 +118,8 @@ parse_flags() {
 		--run-dir | --provider | --run-id | --bootstrap-machines | --workers | --ttl-minutes | --regions | --type | \
 			--image | --ssh-key-ref | --ssh-key-file | --operator-ip | --port-from | --port-to | --cli | --cli-version | \
 			--deploy-commit | --bootstrap-quota-bytes | --nodes-per-machine | --first-port | --batch-size | --batch-pause | \
-			--announcements | --interval-seconds | --collect-seconds | --settle-seconds | --at | --max-machines)
+			--announcements | --interval-seconds | --collect-seconds | --settle-seconds | --at | --max-machines | \
+			--bootstrap-port)
 			[[ $# -ge 2 && "$2" != --* ]] || die "$1 needs a value"
 			local name="${1#--}"
 			printf -v "FLAG_${name//-/_}" '%s' "$2"
@@ -174,9 +183,16 @@ cmd_up() {
 	require_int ttl-minutes 10 2880
 	load_provider "$FLAG_provider"
 	if [[ "$FLAG_provider" != local ]]; then
-		require regions type image ssh-key-ref ssh-key-file operator-ip port-from port-to
+		require regions type image ssh-key-ref ssh-key-file operator-ip port-from port-to bootstrap-port
 		require_int port-from 1024 65000
 		require_int port-to 1024 65000
+		require_int bootstrap-port 1024 65000
+		((FLAG_port_from <= FLAG_port_to)) || die "--port-from $FLAG_port_from is above --port-to $FLAG_port_to"
+		# The firewall opens only port-from..port-to between the machines. The
+		# bootstrap node must listen inside it, or every node runs alone
+		# (11-29 Vultr run: it listened on deploy/p2p-server's 9878).
+		((FLAG_bootstrap_port >= FLAG_port_from && FLAG_bootstrap_port <= FLAG_port_to)) ||
+			die "--bootstrap-port $FLAG_bootstrap_port is outside --port-from $FLAG_port_from .. --port-to $FLAG_port_to: the firewall opens only that range, so no node could reach the bootstrap node. Nothing was rented."
 		[[ "$FLAG_operator_ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--operator-ip must be an IPv4 address"
 	fi
 	if [[ "$FLAG_provider" == hetzner ]]; then
@@ -205,7 +221,7 @@ cmd_up() {
 	{
 		printf 'PROVIDER=%q\nRUN_ID=%q\nTTL_MINUTES=%q\nIMAGE=%q\nSSH_KEY_REF=%q\nSSH_KEY_FILE=%q\n' \
 			"$FLAG_provider" "$RUN_ID" "$TTL_MINUTES" "$IMAGE" "$SSH_KEY_REF" "$SSH_KEY_FILE"
-		printf 'PORT_FROM=%q\nPORT_TO=%q\n' "${FLAG_port_from:-}" "${FLAG_port_to:-}"
+		printf 'PORT_FROM=%q\nPORT_TO=%q\nBOOTSTRAP_PORT=%q\n' "${FLAG_port_from:-}" "${FLAG_port_to:-}" "${FLAG_bootstrap_port:-}"
 		printf 'DEADLINE_MS=%q\n' "$(($(now_ms) + FLAG_ttl_minutes * 60000))"
 	} >"$RUN_DIR/run.env"
 	printf 'name\tid\tip\trole\tregion\n' >"$RUN_DIR/machines.tsv"
@@ -244,6 +260,11 @@ cmd_install() {
 	parse_flags "$@"
 	load_run
 	local name id ip role script
+	# A cloud machine has its address before sshd is up (11-29: every ssh
+	# 30 s after up was closed). Wait for each one, with a limit.
+	while IFS=$'\t' read -r name id ip role _; do
+		provider_wait_ready "$ip" "$name"
+	done < <(machines)
 	if [[ "$PROVIDER" == local ]]; then
 		require cli
 		[[ -x "$FLAG_cli" ]] || die "--cli $FLAG_cli is not an executable file"
@@ -258,6 +279,8 @@ cmd_install() {
 	[[ "$FLAG_cli_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--cli-version must be x.y.z"
 	[[ "$FLAG_deploy_commit" =~ ^[0-9a-f]{40}$ ]] || die "--deploy-commit must be a full 40-hex commit SHA"
 	require_int bootstrap-quota-bytes 1 1000000000000000
+	[[ "${BOOTSTRAP_PORT:-}" =~ ^[0-9]+$ ]] ||
+		die "$RUN_DIR/run.env has no BOOTSTRAP_PORT: this run was set up by an older loadtest.sh. Run down, then up again with --bootstrap-port"
 	printf 'CLI=/usr/local/bin/rotifer\n' >>"$RUN_DIR/run.env"
 	local node_version node_sha host_b64
 	node_version="$(sed -n 1p "$HERE/../p2p-server/node-version")"
@@ -286,7 +309,8 @@ git init -q && git remote add origin https://github.com/rotifer-protocol/rotifer
 git fetch -q --depth 1 origin $FLAG_deploy_commit && git checkout -q FETCH_HEAD
 cd deploy/p2p-server
 ./install.sh >/dev/null 2>&1 || true
-sed -i -e 's|^ROTIFER_P2P_PUBLIC_IP=.*|ROTIFER_P2P_PUBLIC_IP=$ip|' -e 's|^ROTIFER_QUOTA_BYTES=.*|ROTIFER_QUOTA_BYTES=$FLAG_bootstrap_quota_bytes|' /etc/rotifer/p2p.env
+sed -i -e 's|^ROTIFER_P2P_PUBLIC_IP=.*|ROTIFER_P2P_PUBLIC_IP=$ip|' -e 's|^ROTIFER_QUOTA_BYTES=.*|ROTIFER_QUOTA_BYTES=$FLAG_bootstrap_quota_bytes|' -e 's|^ROTIFER_P2P_PORT=.*|ROTIFER_P2P_PORT=$BOOTSTRAP_PORT|' /etc/rotifer/p2p.env
+grep -qx \"ROTIFER_P2P_PORT=$BOOTSTRAP_PORT\" /etc/rotifer/p2p.env
 ./install.sh"
 		fi
 		log "installing $name ($role)"
@@ -305,6 +329,12 @@ bootstrap_addrs() {
 			addr="$(on "$name" "$ip" "rotifer-node-status | sed -n 's/^Address: *//p'")"
 		fi
 		[[ "$addr" == /ip4/*/p2p/* ]] || die "no address for bootstrap machine $name yet"
+		if [[ "$PROVIDER" != local ]]; then
+			local p="${addr#*/tcp/}"
+			p="${p%%/*}"
+			[[ "$p" =~ ^[0-9]+$ ]] && ((p >= PORT_FROM && p <= PORT_TO)) ||
+				die "bootstrap machine $name listens on port $p, outside the firewall's $PORT_FROM..$PORT_TO: no node could reach it ($addr)"
+		fi
 		printf '%s\n' "$addr"
 	done < <(machines bootstrap)
 }
@@ -318,6 +348,11 @@ cmd_start() {
 	require_int batch-size 1 "$NODES_MAX"
 	require_int batch-pause 0 3600
 	[[ -n "${CLI:-}" ]] || die "run install first"
+	if [[ "$PROVIDER" != local ]]; then
+		local last=$((FLAG_first_port + FLAG_nodes_per_machine - 1))
+		((FLAG_first_port >= PORT_FROM && last <= PORT_TO)) ||
+			die "the nodes would listen on $FLAG_first_port..$last, outside the firewall's $PORT_FROM..$PORT_TO: no node could reach them. Pick --first-port so that all $FLAG_nodes_per_machine fit"
+	fi
 	local name id ip role idx=0 port host
 	host=0.0.0.0
 	if [[ "$PROVIDER" == local ]]; then host=127.0.0.1; fi
@@ -439,6 +474,9 @@ fetch_all() {
 	local name id ip role
 	mkdir -p "$RUN_DIR/results"
 	while IFS=$'\t' read -r name id ip role _; do
+		# In the cloud, bootstrap machines run deploy/p2p-server and are not
+		# sampled: nothing to copy.
+		if [[ "$PROVIDER" != local && "$role" == bootstrap ]]; then continue; fi
 		provider_fetch "$ip" "$name" "$REMOTE_OUT" "$RUN_DIR/results/$name" || log "fetch failed on $name"
 	done < <(machines)
 	if [[ -f "$RUN_DIR/clocks.jsonl" ]]; then cp "$RUN_DIR/clocks.jsonl" "$RUN_DIR/results/clocks.jsonl"; fi

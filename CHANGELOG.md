@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.41.0](https://github.com/rotifer-protocol/rotifer-playground/compare/v0.40.0...v0.41.0) (2026-11-29)
+
+
+### Features
+
+* **p2p:** say when each announcement arrived in /received (T-252) ([#640](https://github.com/rotifer-protocol/rotifer-playground/issues/640)) ([e8bdd62](https://github.com/rotifer-protocol/rotifer-playground/commit/e8bdd626541be2c02719139e5c9ae71f2751eac8))
+
+
+### Bug Fixes
+
+* **loadtest:** bootstrap port inside the firewall, wait for sshd, per-run known_hosts (T-252) ([#645](https://github.com/rotifer-protocol/rotifer-playground/issues/645)) ([a2eeec7](https://github.com/rotifer-protocol/rotifer-playground/commit/a2eeec7442787e139030346e275fa48e77de704e))
+* **loadtest:** count clock errors, keep them out of P90; run through symlinks (T-252) ([#643](https://github.com/rotifer-protocol/rotifer-playground/issues/643)) ([5637bd7](https://github.com/rotifer-protocol/rotifer-playground/commit/5637bd747d4f1bc67f4b82a9e289bf305c648b96))
+* **loadtest:** read the wall clock in bash, not from date %3N (T-252) ([#644](https://github.com/rotifer-protocol/rotifer-playground/issues/644)) ([ab5752a](https://github.com/rotifer-protocol/rotifer-playground/commit/ab5752a290a28032370e371076cdbc6c902552df))
+
 ## [0.40.0](https://github.com/rotifer-protocol/rotifer-playground/compare/v0.39.0...v0.40.0) (2026-11-25)
 
 

@@ -13,10 +13,16 @@
  * /received buffer keeps 1024 messages, and collection repeats, so one
  * arrival shows up in many samples: the earliest receivedAtMs per (receiver,
  * gene, publisher) is kept.
+ *
+ * Clock check: an arrival earlier than its publication is a clock error, not
+ * a fast delivery, so it is counted in clockCheck and left out of P90 and
+ * max. So are same-machine reading pairs that went backwards (a publish
+ * answered before it was sent, a negative search time, a clock sample whose
+ * "after" is before its "before"). Any of them makes clockCheck.trusted false.
  */
-import { mkdirSync, readFileSync, readdirSync, existsSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, existsSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 
 /** P2P RFC §9.1 budgets. */
 export const BUDGETS = {
@@ -62,6 +68,8 @@ export interface Published {
   gene: string;
   geneId: string;
   publishedAtMs: number;
+  /** When the publish call returned, on the same machine's clock. */
+  answeredAtMs?: number;
 }
 export interface Search {
   machine: string;
@@ -73,6 +81,8 @@ export interface Search {
 export interface Clock {
   machine: string;
   offsetMs: number;
+  localBeforeMs?: number;
+  localAfterMs?: number;
 }
 
 export interface Records {
@@ -149,6 +159,14 @@ export interface Report {
   search: { count: number; found: number; successRate: number | null; p50Ms: number | null; budgetP50Ms: number; pass: boolean | null };
   crashes: { nodesDown: string[]; failedSamples: number };
   clocks: Record<string, number>;
+  clockCheck: {
+    /** Arrivals earlier than their publication: left out of P90 and max. */
+    arrivalsBeforePublication: number;
+    mostNegativeMs: number | null;
+    /** Same-machine reading pairs whose second reading is the earlier one. */
+    backwardReadings: number;
+    trusted: boolean;
+  };
 }
 
 export function analyze(r: Records, note: string | null = null): Report {
@@ -185,6 +203,7 @@ export function analyze(r: Records, note: string | null = null): Report {
   // Each announcement against every other node that was up at the time:
   // answered at or before the publication and again at or after it.
   const delays: number[] = [];
+  const negative: number[] = [];
   let expected = 0;
   let missing = 0;
   for (const p of r.published) {
@@ -195,6 +214,7 @@ export function analyze(r: Records, note: string | null = null): Report {
       expected++;
       const at = arrival.get(`${k}|${p.geneId}|${p.peerId}`);
       if (at === undefined) missing++;
+      else if (at < published) negative.push(at - published);
       else delays.push(at - published);
     }
   }
@@ -252,8 +272,14 @@ export function analyze(r: Records, note: string | null = null): Report {
     }
   }
 
+  const backwardReadings =
+    r.published.filter((p) => typeof p.answeredAtMs === "number" && p.answeredAtMs < p.publishedAtMs).length +
+    r.search.filter((s) => s.latencyMs < 0).length +
+    r.clocks.filter((c) => typeof c.localBeforeMs === "number" && typeof c.localAfterMs === "number" && c.localAfterMs < c.localBeforeMs)
+      .length;
+
   const found = r.search.filter((s) => s.found);
-  const searchP50 = median(found.map((s) => s.latencyMs));
+  const searchP50 = median(found.map((s) => s.latencyMs).filter((ms) => ms >= 0));
   const cpuMedian = median(cpuPercents);
   const bwMedian = median(kbps);
   const round = (v: number | null, d = 2) => (v === null ? null : Math.round(v * 10 ** d) / 10 ** d);
@@ -265,7 +291,7 @@ export function analyze(r: Records, note: string | null = null): Report {
     announcements: r.published.length,
     broadcast: {
       pairsExpected: expected,
-      pairsReceived: delays.length,
+      pairsReceived: delays.length + negative.length,
       missing,
       missingRatio: expected === 0 ? null : round(missing / expected, 4),
       p90Ms: p90,
@@ -303,6 +329,12 @@ export function analyze(r: Records, note: string | null = null): Report {
     },
     crashes: { nodesDown: nodesDown.sort(), failedSamples },
     clocks: offsets,
+    clockCheck: {
+      arrivalsBeforePublication: negative.length,
+      mostNegativeMs: negative.length ? Math.min(...negative) : null,
+      backwardReadings,
+      trusted: negative.length === 0 && backwardReadings === 0,
+    },
   };
 }
 
@@ -334,6 +366,8 @@ const verdict = (pass: boolean | null) => (pass === null ? "no data" : pass ? "w
 
 export function markdown(rep: Report): string {
   const b = rep.broadcast;
+  const c = rep.clockCheck;
+  const clockNote = c.trusted ? "" : ", clock not trusted";
   const lines = [
     "# Rotifer P2P load test report",
     "",
@@ -342,7 +376,7 @@ export function markdown(rep: Report): string {
     "",
     "| Measure | Value | RFC §9.1 budget | |",
     "|---|---|---|---|",
-    `| Broadcast, arrival − publication, P90 | ${b.p90Ms ?? "–"} ms (max ${b.maxMs ?? "–"} ms) | < ${b.budgetP90Ms} ms, none missing | ${verdict(b.pass)} |`,
+    `| Broadcast, arrival − publication, P90 | ${b.p90Ms ?? "–"} ms (max ${b.maxMs ?? "–"} ms) | < ${b.budgetP90Ms} ms, none missing | ${verdict(b.pass)}${clockNote} |`,
     `| Broadcast, missing | ${b.missing} of ${b.pairsExpected} (${b.missingRatio ?? "–"}) | 0 | |`,
     `| Memory per node, max | ${rep.memory.maxMB ?? "–"} MB (slope ${rep.memory.maxSlopeMBPerHour ?? "–"} MB/h) | < ${rep.memory.budgetMB} MB | ${verdict(rep.memory.pass)} |`,
     `| CPU per node, median (max) | ${rep.cpu.medianPercent ?? "–"} % (${rep.cpu.maxPercent ?? "–"} %) | < ${rep.cpu.budgetPercent} % idle | ${verdict(rep.cpu.pass)} |`,
@@ -352,6 +386,11 @@ export function markdown(rep: Report): string {
     "",
     `Nodes down at their last sample: ${rep.crashes.nodesDown.length ? rep.crashes.nodesDown.join(", ") : "none"}; failed samples: ${rep.crashes.failedSamples}.`,
     `Samples with a full /received buffer (${RECEIVED_BUFFER}; arrivals may have been lost between samples): ${b.bufferFullSamples}.`,
+    `Clock check: ${c.arrivalsBeforePublication} arrival(s) earlier than their publication${
+      c.mostNegativeMs === null ? "" : ` (most −${-c.mostNegativeMs} ms)`
+    }, left out of P90 and max; ${c.backwardReadings} same-machine reading pair(s) went backwards${
+      c.trusted ? "." : ". A clock is not trusted: the broadcast and search times may be off."
+    }`,
     `Clock offsets against the orchestrator (ms): ${Object.keys(rep.clocks).length ? Object.entries(rep.clocks).map(([m, o]) => `${m} ${o}`).join(", ") : "none recorded"}.`,
     "",
     "Bandwidth is each machine's network bytes shared by its nodes; CPU is each node's process time over its whole run, not split into idle and busy; memory is the RSS of each node's daemon process (Node.js and the native node together).",
@@ -386,7 +425,17 @@ function main(argv: string[]): void {
   console.log(markdown(rep));
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Node runs the real file, so a path through a symlink (macOS /tmp is one)
+// spells argv[1] differently from import.meta.url: compare real paths.
+const realOrNull = (p: string) => {
+  try {
+    return realpathSync(p);
+  } catch {
+    return null;
+  }
+};
+const invoked = process.argv[1] ? realOrNull(process.argv[1]) : null;
+if (invoked !== null && invoked === realOrNull(fileURLToPath(import.meta.url))) {
   try {
     main(process.argv.slice(2));
   } catch (err) {

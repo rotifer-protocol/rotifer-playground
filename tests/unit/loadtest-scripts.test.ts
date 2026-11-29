@@ -304,6 +304,7 @@ describe("cloud runs past up (fake ssh)", () => {
     const boot = sh("loadtest.sh", start(a.dir, "19100"), { ...a.env, FAKE_BOOT_PORT: "9878" });
     expect(boot.code).toBe(1);
     expect(boot.err).toContain("t1-b1 listens on port 9878, outside the firewall's 19000..19200");
+    expect(scripts(a.log).some((x) => x.includes("node-host.sh\" start")), "no node started").toBe(false);
     const b = cloudRun("start-workers", "CLI=/usr/local/bin/rotifer\n");
     // 19195..19204: the last 4 are not opened.
     const workers = sh("loadtest.sh", start(b.dir, "19195"), b.env);

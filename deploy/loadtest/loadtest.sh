@@ -367,8 +367,13 @@ cmd_start() {
 		done < <(machines bootstrap)
 	fi
 	local addrs=() bflags=""
-	local addr_line
-	while IFS= read -r addr_line; do addrs+=("$addr_line"); done < <(bootstrap_addrs)
+	local addr_line boot
+	# Not `< <(bootstrap_addrs)`: a die in there would end only that subshell,
+	# and start would go on with no bootstrap address (bash 5; bash 3.2 then
+	# happened to stop on the empty array).
+	boot="$(bootstrap_addrs)" || exit 1
+	while IFS= read -r addr_line; do if [[ -n "$addr_line" ]]; then addrs+=("$addr_line"); fi; done <<<"$boot"
+	((${#addrs[@]})) || die "no bootstrap address: the run has no bootstrap machine"
 	for a in "${addrs[@]}"; do bflags+=" --bootstrap '$a'"; done
 	while IFS=$'\t' read -r name id ip role _; do
 		if [[ "$PROVIDER" == local ]]; then

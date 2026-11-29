@@ -28,7 +28,7 @@ const cloudUp = (runDir: string, maxMachines: string[] = ["--max-machines", "3"]
   "up", "--run-dir", runDir, "--provider", "hetzner", "--run-id", "t1", "--bootstrap-machines", "2", "--workers", "1",
   "--ttl-minutes", "30", "--regions", "fsn1", "--type", "cx23", "--image", "ubuntu-24.04", "--ssh-key-ref", "k",
   "--ssh-key-file", join(ROOT, "key"), "--operator-ip", "203.0.113.7", "--port-from", "19000", "--port-to", "19100",
-  ...maxMachines,
+  "--bootstrap-port", "19000", ...maxMachines,
 ];
 
 afterAll(() => rmSync(ROOT, { recursive: true, force: true }));
@@ -128,7 +128,8 @@ describe("loadtest scripts", () => {
       "loadtest.sh",
       ["up", "--run-dir", run, "--provider", "vultr", "--run-id", "big", "--bootstrap-machines", "1", "--workers", "50",
         "--ttl-minutes", "30", "--regions", "fra", "--type", "vc2-1c-1gb", "--image", "2284", "--ssh-key-ref", "k",
-        "--ssh-key-file", join(ROOT, "key"), "--operator-ip", "203.0.113.7", "--port-from", "19000", "--port-to", "19100"],
+        "--ssh-key-file", join(ROOT, "key"), "--operator-ip", "203.0.113.7", "--port-from", "19000", "--port-to", "19100",
+        "--bootstrap-port", "19000"],
       // A dead local port: had the check failed, no request could leave.
       { LOADTEST_TOKEN_FILE: token, VULTR_API: "http://127.0.0.1:9" },
     );
@@ -192,6 +193,187 @@ describe("loadtest scripts", () => {
  * provider and the step, and never print 0. A fake API on loopback plays each
  * failure; "ok" is the control (an empty run really is 0).
  */
+/**
+ * Cloud runs past `up`, with ssh and scp replaced by fakes on PATH: each call
+ * is logged (arguments, and the script on stdin), the first FAKE_SSH_FAIL
+ * calls fail the way a machine whose sshd is not up yet does, and a script
+ * asking for rotifer-node-status gets a bootstrap address on FAKE_BOOT_PORT.
+ * No machine, no API call.
+ */
+describe("cloud runs past up (fake ssh)", () => {
+  const BIN = join(ROOT, "fake-ssh-bin");
+  const EXAMPLE = join(DIR, "..", "p2p-server", "rotifer-p2p.env.example");
+
+  beforeAll(() => {
+    mkdirSync(BIN, { recursive: true });
+    writeFileSync(
+      join(BIN, "ssh"),
+      [
+        "#!/bin/bash",
+        'n=$(( $(cat "$FAKE_LOG/n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$FAKE_LOG/n"',
+        "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/ssh.args\"",
+        'cat >"$FAKE_LOG/ssh.$n.stdin"',
+        'if (( n <= ${FAKE_SSH_FAIL:-0} )); then echo "Connection closed by UNKNOWN port 65535" >&2; exit 255; fi',
+        'if grep -q rotifer-node-status "$FAKE_LOG/ssh.$n.stdin"; then echo "/ip4/198.51.100.1/tcp/${FAKE_BOOT_PORT:-19000}/p2p/12D3KooWFake"; fi',
+        "exit 0",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(join(BIN, "scp"), ["#!/bin/bash", "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/scp.args\"", "exit 0", ""].join("\n"));
+    chmodSync(join(BIN, "ssh"), 0o755);
+    chmodSync(join(BIN, "scp"), 0o755);
+  });
+
+  /** A run as `up` leaves it on Vultr: one bootstrap and one worker machine. */
+  function cloudRun(tag: string, extraEnv = ""): { dir: string; log: string; env: Record<string, string> } {
+    const dir = join(ROOT, `fake-${tag}`);
+    const log = join(dir, "fake-log");
+    mkdirSync(log, { recursive: true });
+    writeFileSync(join(ROOT, "key"), "not a key\n");
+    writeFileSync(
+      join(dir, "run.env"),
+      `PROVIDER=vultr\nRUN_ID=t1\nTTL_MINUTES=30\nIMAGE=2284\nSSH_KEY_REF=k\nSSH_KEY_FILE=${join(ROOT, "key")}\n` +
+        `PORT_FROM=19000\nPORT_TO=19200\nBOOTSTRAP_PORT=19000\n${extraEnv}`,
+    );
+    writeFileSync(
+      join(dir, "machines.tsv"),
+      "name\tid\tip\trole\tregion\nt1-b1\tid-b1\t198.51.100.1\tbootstrap\tfra\nt1-w1\tid-w1\t198.51.100.2\tworker\tams\n",
+    );
+    return {
+      dir,
+      log,
+      env: { PATH: `${BIN}:${process.env.PATH}`, FAKE_LOG: log, LOADTEST_SSH_WAIT_SECONDS: "20", LOADTEST_SSH_RETRY_SECONDS: "0.2" },
+    };
+  }
+  const install = (dir: string) => [
+    "install", "--run-dir", dir, "--cli-version", "0.40.0", "--deploy-commit", "a".repeat(40), "--bootstrap-quota-bytes", "1000",
+  ];
+  const start = (dir: string, firstPort: string) => [
+    "start", "--run-dir", dir, "--nodes-per-machine", "10", "--first-port", firstPort, "--batch-size", "5", "--batch-pause", "0",
+  ];
+  const lines = (file: string) => readFileSync(file, "utf-8").trim().split("\n");
+  /** The scripts ssh was handed, in call order. */
+  const scripts = (log: string) => lines(join(log, "ssh.args")).map((_, i) => readFileSync(join(log, `ssh.${i + 1}.stdin`), "utf-8"));
+
+  it("up refuses a bootstrap port the firewall would not open, before renting (fix 1)", () => {
+    writeFileSync(join(ROOT, "key"), "not a key\n");
+    const token = join(ROOT, "vultr-token-bp");
+    writeFileSync(token, "dummy-not-a-token\n");
+    chmodSync(token, 0o600);
+    // A dead local port: had the check failed, no request could leave.
+    const env = { LOADTEST_TOKEN_FILE: token, VULTR_API: "http://127.0.0.1:9" };
+    const args = (dir: string, bootstrapPort: string[]) => [
+      "up", "--run-dir", join(ROOT, dir), "--provider", "vultr", "--run-id", "bp", "--bootstrap-machines", "1", "--workers", "1",
+      "--ttl-minutes", "30", "--regions", "fra", "--type", "vc2-1c-1gb", "--image", "2284", "--ssh-key-ref", "k",
+      "--ssh-key-file", join(ROOT, "key"), "--operator-ip", "203.0.113.7", "--port-from", "19000", "--port-to", "19200",
+      ...bootstrapPort,
+    ];
+    const none = sh("loadtest.sh", args("bp-none", []), env);
+    expect(none.code).toBe(1);
+    expect(none.err).toContain("missing --bootstrap-port");
+    // The deploy package's own default, 9878, is what the 11-29 Vultr run listened on.
+    const outside = sh("loadtest.sh", args("bp-out", ["--bootstrap-port", "9878"]), env);
+    expect(outside.code).toBe(1);
+    expect(outside.err).toContain("--bootstrap-port 9878 is outside --port-from 19000 .. --port-to 19200");
+    expect(outside.err).toContain("Nothing was rented");
+    expect(existsSync(join(ROOT, "bp-out", "machines.tsv")), "nothing rented").toBe(false);
+  });
+
+  it("install sets the bootstrap node's port to --bootstrap-port, not the deploy package's 9878 (fix 1)", () => {
+    const { dir, log, env } = cloudRun("install-port");
+    const r = sh("loadtest.sh", install(dir), env);
+    expect(r.code, r.err).toBe(0);
+    const boot = scripts(log).find((x) => x.includes("deploy/p2p-server"));
+    expect(boot, "a bootstrap install script").toBeDefined();
+    // Apply the script's own edit of p2p.env to the package's example file.
+    const sed = boot!.split("\n").find((l) => l.startsWith("sed -i") && l.includes("/etc/rotifer/p2p.env"));
+    expect(sed, "the script edits p2p.env").toBeDefined();
+    const envFile = join(dir, "p2p.env");
+    writeFileSync(envFile, readFileSync(EXAMPLE, "utf-8"));
+    // GNU sed takes -i bare, BSD sed wants a suffix: give one either way.
+    const applied = spawnSync("bash", ["-c", sed!.replace("/etc/rotifer/p2p.env", envFile).replace(/^sed -i /, "sed -i.bak ")]);
+    expect(applied.status, String(applied.stderr)).toBe(0);
+    const ports = lines(envFile).filter((l) => l.startsWith("ROTIFER_P2P_PORT="));
+    expect(ports).toEqual(["ROTIFER_P2P_PORT=19000"]);
+    // And the machine checks the edit took, instead of running on another port.
+    expect(boot).toContain('grep -qx "ROTIFER_P2P_PORT=19000" /etc/rotifer/p2p.env');
+  });
+
+  it("start refuses a bootstrap address or worker ports outside the firewall's range (fix 1)", () => {
+    const a = cloudRun("start-boot", "CLI=/usr/local/bin/rotifer\n");
+    const boot = sh("loadtest.sh", start(a.dir, "19100"), { ...a.env, FAKE_BOOT_PORT: "9878" });
+    expect(boot.code).toBe(1);
+    expect(boot.err).toContain("t1-b1 listens on port 9878, outside the firewall's 19000..19200");
+    expect(scripts(a.log).some((x) => x.includes("node-host.sh\" start")), "no node started").toBe(false);
+    const b = cloudRun("start-workers", "CLI=/usr/local/bin/rotifer\n");
+    // 19195..19204: the last 4 are not opened.
+    const workers = sh("loadtest.sh", start(b.dir, "19195"), b.env);
+    expect(workers.code).toBe(1);
+    expect(workers.err).toContain("19195..19204, outside the firewall's 19000..19200");
+    expect(existsSync(join(b.log, "ssh.args")), "nothing started").toBe(false);
+    const c = cloudRun("start-ok", "CLI=/usr/local/bin/rotifer\n");
+    const ok = sh("loadtest.sh", start(c.dir, "19100"), c.env);
+    expect(ok.code, ok.err).toBe(0);
+  });
+
+  it("install waits for ssh on every machine before using it (fix 2)", () => {
+    const { dir, log, env } = cloudRun("wait");
+    // The first 3 connections fail, as on 11-29 when sshd was not up yet.
+    const r = sh("loadtest.sh", install(dir), { ...env, FAKE_SSH_FAIL: "3" });
+    expect(r.code, r.err).toBe(0);
+    const all = scripts(log);
+    // Probes until ssh answers, then the install scripts run, each once.
+    expect(all.filter((x) => x.includes("deploy/p2p-server"))).toHaveLength(1);
+    expect(all.filter((x) => x.includes("@rotifer/playground@0.40.0"))).toHaveLength(1);
+    expect(all.findIndex((x) => x.includes("apt-get")), "nothing is installed before ssh answers").toBeGreaterThan(3);
+  });
+
+  it("install gives up on ssh at the limit, naming the machine and the last error (fix 2)", () => {
+    const { dir, log, env } = cloudRun("wait-never");
+    const t0 = Date.now();
+    const r = sh("loadtest.sh", install(dir), { ...env, FAKE_SSH_FAIL: "100000", LOADTEST_SSH_WAIT_SECONDS: "1" });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("t1-b1 (198.51.100.1): SSH did not answer within 1 s");
+    expect(r.err).toContain("Connection closed by UNKNOWN port 65535");
+    expect(Date.now() - t0).toBeLessThan(15_000);
+    expect(scripts(log).some((x) => x.includes("apt-get")), "nothing installed").toBe(false);
+  });
+
+  it("ssh and scp use the run's own known_hosts, never the global one (fix 3)", () => {
+    const { dir, log, env } = cloudRun("known-hosts");
+    expect(sh("loadtest.sh", install(dir), env).code).toBe(0);
+    expect(sh("loadtest.sh", ["fetch", "--run-dir", dir], env).code).toBe(0);
+    const calls = [...lines(join(log, "ssh.args")), ...lines(join(log, "scp.args"))];
+    expect(calls.length).toBeGreaterThan(2);
+    for (const c of calls) {
+      expect(c).toContain(`UserKnownHostsFile=${dir}/known_hosts`);
+      expect(c).toContain("GlobalKnownHostsFile=/dev/null");
+      expect(c).toContain("StrictHostKeyChecking=accept-new");
+    }
+  });
+
+  it("ssh and scp reuse one connection per machine (optional 5)", () => {
+    const { dir, log, env } = cloudRun("control");
+    expect(sh("loadtest.sh", install(dir), env).code).toBe(0);
+    expect(sh("loadtest.sh", ["fetch", "--run-dir", dir], env).code).toBe(0);
+    for (const c of [...lines(join(log, "ssh.args")), ...lines(join(log, "scp.args"))]) {
+      expect(c).toContain("ControlMaster=auto");
+      expect(c).toMatch(/ControlPath=\/tmp\/rotifer-lt-\d+\/t1-%C/);
+      expect(c).toContain("ControlPersist=");
+    }
+  });
+
+  it("fetch copies only from workers: bootstrap machines collect nothing (optional 4)", () => {
+    const { dir, log, env } = cloudRun("fetch");
+    const r = sh("loadtest.sh", ["fetch", "--run-dir", dir], env);
+    expect(r.code, r.err).toBe(0);
+    const scps = lines(join(log, "scp.args"));
+    expect(scps).toHaveLength(1);
+    expect(scps[0]).toContain("root@198.51.100.2:");
+    expect(r.err).not.toContain("fetch failed");
+  });
+});
+
 describe("down and count when the cloud API fails", () => {
   type Mode = "ok" | "401" | "garbage" | "nolist";
   let mode: Mode = "ok";

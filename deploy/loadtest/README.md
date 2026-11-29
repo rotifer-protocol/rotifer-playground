@@ -55,19 +55,54 @@ Only after the owner has approved the spend. You need:
 - an SSH key the provider knows (`--ssh-key-ref`) and its private file
   (`--ssh-key-file`);
 - your public IP (`--operator-ip`): the firewall lets SSH in only from it, and
-  the P2P ports only between the run's machines.
+  the ports `--port-from`..`--port-to` only between the run's machines.
+
+Every node has to listen inside `--port-from`..`--port-to`, or no other node
+can reach it: the bootstrap machines on `--bootstrap-port` (not
+`deploy/p2p-server`'s default 9878, which the official nodes keep), the
+workers on `start --first-port` and the next `--nodes-per-machine − 1`
+ports. `up` refuses a bootstrap port outside the range before renting;
+`install` checks the port took on each bootstrap machine; `start` refuses
+worker ports or a bootstrap address outside it before starting a node.
+
+A whole Vultr run, from the repository root. Set the first three lines; the
+rest runs as it is:
 
 ```bash
-export LOADTEST_TOKEN_FILE=~/.config/rotifer-loadtest/hetzner.token
-deploy/loadtest/loadtest.sh up --run-dir ./runs/b3-1 --provider hetzner --run-id b3-1 \
-  --bootstrap-machines 1 --workers 1 --ttl-minutes 180 --regions fsn1,hel1 --type cx23 \
-  --image ubuntu-24.04 --ssh-key-ref loadtest --ssh-key-file ~/.ssh/loadtest \
-  --operator-ip 203.0.113.7 --port-from 19000 --port-to 19200 --max-machines 2
-deploy/loadtest/loadtest.sh install --run-dir ./runs/b3-1 --cli-version 0.40.0 \
-  --deploy-commit <sha> --bootstrap-quota-bytes 1073741824
+export LOADTEST_TOKEN_FILE=~/.config/rotifer-loadtest/vultr.token
+KEY_ID=<your Vultr SSH key id>     # GET /v2/ssh-keys, or the console's SSH Keys page
+KEY_FILE=~/.ssh/loadtest           # the private half of that key
+RUN=./runs/b3-1
+deploy/loadtest/loadtest.sh up --run-dir "$RUN" --provider vultr --run-id b3-1 \
+  --bootstrap-machines 1 --workers 1 --ttl-minutes 180 --regions fra,ams --type vc2-1c-1gb \
+  --image 2284 --ssh-key-ref "$KEY_ID" --ssh-key-file "$KEY_FILE" \
+  --operator-ip "$(curl -4 -fsS https://api.ipify.org)" \
+  --port-from 19000 --port-to 19200 --bootstrap-port 19000
+deploy/loadtest/loadtest.sh install --run-dir "$RUN" --cli-version 0.40.0 \
+  --deploy-commit "$(git rev-parse origin/main)" --bootstrap-quota-bytes 1073741824
+deploy/loadtest/loadtest.sh start --run-dir "$RUN" --nodes-per-machine 10 --first-port 19100 \
+  --batch-size 5 --batch-pause 2
+deploy/loadtest/loadtest.sh run --run-dir "$RUN" --announcements 20 --interval-seconds 3 \
+  --collect-seconds 5 --settle-seconds 20
+deploy/loadtest/loadtest.sh down --run-dir "$RUN"
+node deploy/loadtest/analyze.mts --results "$RUN/results" --out "$RUN/report"
 ```
 
-then `start`, `run` and `down` as in the dry run. A Vultr run takes at most
+`--image 2284` is Vultr's os_id for Ubuntu 24.04 x64 (check `GET /v2/os`).
+For Hetzner: `--provider hetzner`, its token file, `--regions fsn1,hel1
+--type cx23 --image ubuntu-24.04`, the SSH key's name as `--ssh-key-ref`,
+and `--max-machines` (below).
+
+`install` first waits until every machine answers SSH: a new machine has its
+address before its sshd is up. It tries every 5 s for up to 10 minutes
+(`LOADTEST_SSH_WAIT_SECONDS`, `LOADTEST_SSH_RETRY_SECONDS`), then stops
+naming the machine and SSH's last error. SSH keeps the machines' host keys
+in the run's own `known_hosts`, never in `~/.ssh/known_hosts`: providers hand
+a deleted machine's address to the next new one, with a new key. Each
+machine gets one SSH connection, reused by every call for 2 minutes after
+the last (socket in `/tmp/rotifer-lt-<uid>/`).
+
+A Vultr run takes at most
 49 machines: its firewall group holds 50 rules, one per machine plus SSH.
 `up` refuses a bigger run before renting anything.
 
@@ -153,7 +188,7 @@ not measure the nodes at all (and without `/proc/net/dev`, on macOS, it is 0).
 A provider is a file in `providers/` that defines the functions listed at the
 top of `providers/local.sh` (`provider_check`, `provider_create`,
 `provider_firewall`, `provider_list`, `provider_delete`, `provider_cleanup`,
-`provider_exec`, `provider_fetch`). `provider_list` must find every billed
+`provider_wait_ready`, `provider_exec`, `provider_fetch`). `provider_list` must find every billed
 machine of a run by its label or tag alone, so `down` can delete them even
 when `machines.tsv` is lost.
 

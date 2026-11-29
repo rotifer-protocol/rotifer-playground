@@ -11,6 +11,7 @@
 #   provider_list RUN_ID                 print "ID<TAB>NAME" of every billed machine of the run
 #   provider_delete ID                   delete one machine (stops its billing)
 #   provider_cleanup RUN_ID              after the machines: delete the run's firewall
+#   provider_wait_ready IPV4 NAME        return once provider_exec works, or fail saying why
 #   provider_exec IPV4 NAME SCRIPT       run SCRIPT (bash) on the machine
 #   provider_fetch IPV4 NAME REMOTE_DIR LOCAL_DIR
 #                                        copy REMOTE_DIR from the machine into LOCAL_DIR
@@ -18,6 +19,8 @@
 PROVIDER_BILLED=0
 
 provider_check() { :; }
+
+provider_wait_ready() { :; }
 
 local_machine_dir() { printf '%s/machines/%s\n' "$RUN_DIR" "$1"; }
 

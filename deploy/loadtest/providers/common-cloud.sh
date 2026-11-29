@@ -59,13 +59,47 @@ cloud_user_data() {
 	printf '#cloud-config\nruncmd:\n  - [ shutdown, -h, "+%s" ]\n' "$TTL_MINUTES"
 }
 
-SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=15 -o ServerAliveInterval=30)
+# SSH options, set per call since RUN_DIR and RUN_ID are only known then.
+# - The run's own known_hosts: providers give a used address to the next new
+#   machine, so a global file holds a stale key for it (11-29, Vultr).
+# - One connection per machine, reused by every call: each new connection
+#   through a proxy can be dropped (11-29: about 7 %). The socket lives
+#   under /tmp, short enough for the 104-byte socket path limit.
+ssh_opts() {
+	local ctl
+	ctl="/tmp/rotifer-lt-$(id -u)"
+	mkdir -p "$ctl" && chmod 700 "$ctl"
+	SSH_OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=accept-new
+		-o "UserKnownHostsFile=$RUN_DIR/known_hosts" -o GlobalKnownHostsFile=/dev/null
+		-o ConnectTimeout=15 -o ServerAliveInterval=30
+		-o ControlMaster=auto -o "ControlPath=$ctl/$RUN_ID-%C" -o ControlPersist=120)
+}
+
+# provider_wait_ready IPV4 NAME: until the machine answers SSH, or die after
+# LOADTEST_SSH_WAIT_SECONDS (600), trying every LOADTEST_SSH_RETRY_SECONDS (5).
+provider_wait_ready() {
+	local ip="$1" name="$2" limit="${LOADTEST_SSH_WAIT_SECONDS:-600}" pause="${LOADTEST_SSH_RETRY_SECONDS:-5}" t0 err last
+	ssh_opts
+	t0=$SECONDS
+	err="$(mktemp)"
+	until ssh "${SSH_OPTS[@]}" -i "$SSH_KEY_FILE" "root@$ip" true </dev/null 2>"$err"; do
+		if ((SECONDS - t0 >= limit)); then
+			last="$(tail -n 1 "$err")"
+			rm -f "$err"
+			die "$name ($ip): SSH did not answer within $limit s (sshd not up yet, or the firewall does not let SSH in from --operator-ip): ${last:-no error text}"
+		fi
+		sleep "$pause"
+	done
+	rm -f "$err"
+}
 
 provider_exec() {
+	ssh_opts
 	ssh "${SSH_OPTS[@]}" -i "$SSH_KEY_FILE" "root@$1" "MACHINE_HOME=/root bash -s" <<<"$3"
 }
 
 provider_fetch() {
+	ssh_opts
 	mkdir -p "$4"
 	scp -q -r "${SSH_OPTS[@]}" -i "$SSH_KEY_FILE" "root@$1:/root/$3/." "$4/"
 }

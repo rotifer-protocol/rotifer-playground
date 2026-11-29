@@ -9,8 +9,11 @@ name: Load-test dry run
 #
 # Manual only. To run it: Actions → "Load-test dry run" → Run workflow.
 
+# TRIAL ONLY, never merge: clock probe on push (T-252).
 on:
   workflow_dispatch:
+  push:
+    branches: [claude/t252-clock-probe]
 
 permissions:
   contents: read
@@ -55,6 +58,25 @@ jobs:
           echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
           echo "RUN_DIR=$RUNNER_TEMP/lt" >>"$GITHUB_ENV"
 
+      - name: Clock setup of this runner
+        run: |
+          echo "clocksource: $(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)"
+          echo "available: $(cat /sys/devices/system/clocksource/clocksource0/available_clocksource)"
+          nproc
+          systemctl is-active chrony chronyd systemd-timesyncd ntp 2>/dev/null || true
+          lsmod | grep -E '^hv_utils|^hv_vmbus' || true
+          chronyc tracking 2>/dev/null || true
+          chronyc sources 2>/dev/null || true
+          timedatectl 2>/dev/null || true
+
+      - name: Clock probe, idle, 60 s
+        run: python3 deploy/loadtest/clock-probe.py 60 | tee "$RUNNER_TEMP/probe-idle.jsonl" | tail -40
+
+      - name: Clock probe during the run, in the background
+        run: |
+          nohup python3 deploy/loadtest/clock-probe.py 420 >"$RUNNER_TEMP/probe-run.jsonl" 2>&1 &
+          echo "started"
+
       - name: Up (two local machines)
         run: |
           deploy/loadtest/loadtest.sh up --run-dir "$RUN_DIR" --provider local --run-id dry \
@@ -79,6 +101,16 @@ jobs:
           if [ -f "$RUN_DIR/run.env" ]; then
             deploy/loadtest/loadtest.sh down --run-dir "$RUN_DIR"
           fi
+
+      - name: Clock probe results
+        if: always()
+        run: |
+          for i in $(seq 1 100); do grep -q '"summary"' "$RUNNER_TEMP/probe-run.jsonl" && break; sleep 5; done
+          echo "== idle"; grep '"summary"' "$RUNNER_TEMP/probe-idle.jsonl" || true
+          echo "== during the run"; tail -60 "$RUNNER_TEMP/probe-run.jsonl"
+          sudo journalctl -u chrony --no-pager 2>/dev/null | tail -40 || true
+          sudo dmesg 2>/dev/null | grep -i -E 'clock|time|tsc|hv_utils' | tail -40 || true
+          cp "$RUNNER_TEMP"/probe-*.jsonl "$RUN_DIR/" || true
 
       - name: Analyse
         run: |
@@ -125,4 +157,5 @@ jobs:
             ${{ runner.temp }}/lt/report/
             ${{ runner.temp }}/lt/results/
             ${{ runner.temp }}/lt/*.log
+            ${{ runner.temp }}/lt/probe-*.jsonl
           if-no-files-found: warn

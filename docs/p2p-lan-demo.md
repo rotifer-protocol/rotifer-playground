@@ -8,14 +8,17 @@ discovery (manual bootstrap) + announcement propagation.
 You need at least two machines; three makes the gossip fan-out obvious. The
 walkthrough assumes macOS, but the only OS-specific note is the firewall prompt.
 
-> **There is no public Rotifer network yet — you bootstrap your own.**
+> **This guide builds a network of your own machines.**
 > Nodes ship with no default bootstrap peer, so `network start` on its own
-> listens without joining anything. That is deliberate: official bootstrap
-> infrastructure is not deployed, and shipping a placeholder address would only
-> fail silently. Point nodes at each other explicitly with `--bootstrap`, as this
-> guide does, or — on releases after 0.33.1 — let mDNS find them on one LAN (see
-> Notes). Use `/ip4/` addresses — `/dns4/` needs a DNS-resolving transport
-> that this build intentionally omits.
+> listens without joining anything. The official public nodes are online, but
+> their addresses are published only on the
+> [CLI `network` docs page](https://rotifer.dev/docs/cli/network/) on
+> rotifer.dev, not in this repository, and nodes do not use them by default:
+> pass one with `--bootstrap` to join them. Here, point nodes
+> at each other explicitly with `--bootstrap`, as this guide does, or — on
+> releases after 0.33.1 — let mDNS find them on one LAN (see Notes). Use
+> `/ip4/` addresses — `/dns4/` needs a DNS-resolving transport that this build
+> intentionally omits.
 >
 > P2P is also **off by default** (`enabled: false`): the CLI never joins a
 > network unless you ask it to.

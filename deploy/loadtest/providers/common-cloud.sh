@@ -22,31 +22,72 @@ cloud_check_token() {
 # cloud_api METHOD URL [JSON]: the response body on stdout; a network error
 # or a non-2xx answer fails, naming the provider, the call, the status and
 # the API's error message (never the request headers).
+#
+# Retries (11-30: curl 35 on GET, POST and DELETE through the run's exit):
+# no answer, an empty answer to a GET, and HTTP 429 or 5xx are tried again,
+# LOADTEST_API_TRIES times in all (4), waiting LOADTEST_API_RETRY_SECONDS (2)
+# and doubling. A POST is never repeated here: it may have created something
+# whose answer was lost, so the provider looks before it posts again
+# (vultr_post). No answer after the last try exits 75, any other failure 1,
+# so a caller can tell "the call may have happened" from "it was refused".
+# A DELETE answered 404 after a retry is done (the lost answer was the
+# delete). With CLOUD_API_404=ok, a 404 returns 3 instead of failing.
 cloud_api() {
-	local method="$1" url="$2" body="${3:-}" out status token where
+	local method="$1" url="$2" body="${3:-}" out status token where try=1 tries wait
 	where="$PROVIDER_NAME: $method ${url%%\?*}"
+	tries="${LOADTEST_API_TRIES:-4}"
+	wait="${LOADTEST_API_RETRY_SECONDS:-2}"
 	[[ -n "${LOADTEST_TOKEN_FILE:-}" && -r "$LOADTEST_TOKEN_FILE" ]] ||
 		die "$where: set LOADTEST_TOKEN_FILE to a readable file holding the API token"
 	out="$(mktemp)"
-	token="$(tr -d '\r\n' <"$LOADTEST_TOKEN_FILE")"
-	if [[ -n "$body" ]]; then
-		status="$(curl -sS --max-time 60 -o "$out" -w '%{http_code}' -X "$method" \
-			-H @<(printf 'Authorization: Bearer %s\n' "$token") -H 'content-type: application/json' \
-			--data "$body" "$url")" || status=000
-	else
-		status="$(curl -sS --max-time 60 -o "$out" -w '%{http_code}' -X "$method" \
-			-H @<(printf 'Authorization: Bearer %s\n' "$token") "$url")" || status=000
-	fi
-	token=
+	while :; do
+		token="$(tr -d '\r\n' <"$LOADTEST_TOKEN_FILE")"
+		if [[ -n "$body" ]]; then
+			status="$(curl -sS --max-time 60 -o "$out" -w '%{http_code}' -X "$method" \
+				-H @<(printf 'Authorization: Bearer %s\n' "$token") -H 'content-type: application/json' \
+				--data "$body" "$url")" || status=000
+		else
+			status="$(curl -sS --max-time 60 -o "$out" -w '%{http_code}' -X "$method" \
+				-H @<(printf 'Authorization: Bearer %s\n' "$token") "$url")" || status=000
+		fi
+		token=
+		local again=""
+		if [[ "$status" == 000 ]]; then
+			again="no answer (network error or timeout)"
+		elif [[ "$method" == GET && "$status" == 2* && ! -s "$out" ]]; then
+			again="an empty answer"
+		elif [[ "$method" != POST && ("$status" == 429 || "$status" == 5*) ]]; then
+			again="HTTP $status"
+		fi
+		[[ -n "$again" && "$method" != POST && $try -lt $tries ]] || break
+		log "$where: $again; retrying in ${wait}s (try $((try + 1)) of $tries)"
+		sleep "$wait"
+		wait="$(awk -v w="$wait" 'BEGIN { print w * 2 }')"
+		try=$((try + 1))
+	done
 	if [[ "$status" == 000 ]]; then
 		rm -f "$out"
-		die "$where: no answer (network error or timeout)"
+		log "$where: no answer (network error or timeout), $try of $tries tries"
+		exit 75
+	fi
+	if [[ "$status" == 404 && ("$method" == DELETE && $try -gt 1) ]]; then
+		rm -f "$out"
+		log "$where: gone after a retry: the lost answer was the delete"
+		return 0
+	fi
+	if [[ "$status" == 404 && "${CLOUD_API_404:-}" == ok ]]; then
+		rm -f "$out"
+		return 3
 	fi
 	if [[ "$status" != 2* ]]; then
 		local msg
 		msg="$(jq -r '.error.message // .error // empty' "$out" 2>/dev/null | head -c 300)"
 		rm -f "$out"
 		die "$where answered HTTP $status${msg:+: $msg}"
+	fi
+	if [[ "$method" == GET && ! -s "$out" ]]; then
+		rm -f "$out"
+		die "$where answered HTTP $status with an empty body"
 	fi
 	cat "$out"
 	rm -f "$out"

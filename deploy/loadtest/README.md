@@ -15,7 +15,7 @@ the owner's approval first.
 | `node-host.sh` | Runs on each machine: starts ≤ 10 nodes (own HOME, own port), samples them, announces, searches, stops |
 | `analyze.mts` | Reads the collected records, writes `report.json` and `report.md` |
 | `providers/local.sh` | "Machines" are directories on this computer, every address 127.0.0.1 |
-| `providers/hetzner.sh`, `providers/vultr.sh` | Cloud providers (not yet run against the real APIs) |
+| `providers/hetzner.sh`, `providers/vultr.sh` | Cloud providers (Vultr run against the real API from 11-30; Hetzner not yet) |
 | `providers/common-cloud.sh` | Token-file check, API calls, SSH, the power-off timer |
 
 `--help` on each script lists every command and flag; every flag that opens
@@ -120,7 +120,16 @@ the run's label or tag, deletes the firewall, then counts what is still
 billed and exits 1 unless that is 0. `count` prints that number at any time.
 When the provider cannot be asked (no network, the token refused, an answer
 that is not a list), both exit 1 without a number and name the provider and
-the call: an unknown count is never reported as 0.
+the call: an unknown count is never reported as 0. Vultr's list is fetched
+whole and filtered here, by the run's tag or a label `<run-id>-b<N>` /
+`<run-id>-w<N>`: its `?tag=` filter found none of a run's machines (11-30).
+A machine in `machines.tsv` that the list leaves out is then asked for by
+id; if it still exists, or cannot be asked about, the count is unknown too.
+A call with no answer, an empty answer, HTTP 429 or 5xx is tried 4 times in
+all, waiting 2 s and doubling (`LOADTEST_API_TRIES`,
+`LOADTEST_API_RETRY_SECONDS`). A create is never repeated blind: after a
+lost answer Vultr's list is checked for the machine (or firewall rule)
+first, and if the list cannot be read, `up` stops instead.
 `up` also starts a local watchdog that runs `down` when `--ttl-minutes` is
 over, and every machine powers itself off then. A powered-off machine is
 still billed (Vultr bills it in full), so the watchdog and `down` are what

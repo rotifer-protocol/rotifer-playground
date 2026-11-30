@@ -214,7 +214,11 @@ describe("cloud runs past up (fake ssh)", () => {
         "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/ssh.args\"",
         'cat >"$FAKE_LOG/ssh.$n.stdin"',
         'if (( n <= ${FAKE_SSH_FAIL:-0} )); then echo "Connection closed by UNKNOWN port 65535" >&2; exit 255; fi',
-        'if grep -q rotifer-node-status "$FAKE_LOG/ssh.$n.stdin"; then echo "/ip4/198.51.100.1/tcp/${FAKE_BOOT_PORT:-19000}/p2p/12D3KooWFake"; fi',
+        // The bootstrap diag script also runs rotifer-node-status: only the address lookup is answered.
+        'if grep -q "rotifer-node-status | sed" "$FAKE_LOG/ssh.$n.stdin"; then echo "/ip4/198.51.100.1/tcp/${FAKE_BOOT_PORT:-19000}/p2p/12D3KooWFake"; fi',
+        // node-host.sh connected / probe on a worker, as FAKE_CONNECTED ("C T") and FAKE_PROBE (a TCP state) say.
+        'if grep -q "node-host.sh\\" connected" "$FAKE_LOG/ssh.$n.stdin"; then echo "${FAKE_CONNECTED:-10 10}"; fi',
+        'if grep -q "node-host.sh\\" .*probe" "$FAKE_LOG/ssh.$n.stdin"; then printf "/ip4/198.51.100.1/tcp/19000/p2p/12D3KooWFake\\t%s\\n" "${FAKE_PROBE:-open}"; fi',
         "exit 0",
         "",
       ].join("\n"),
@@ -363,14 +367,158 @@ describe("cloud runs past up (fake ssh)", () => {
     }
   });
 
-  it("fetch copies only from workers: bootstrap machines collect nothing (optional 4)", () => {
+  // 11-30, b3-0e: 0 connections all run long, and nothing came back from the
+  // bootstrap machine to tell why. Fetch now runs diag everywhere and copies
+  // from the bootstrap machine too (this replaces "fetch copies only from
+  // workers", optional 4, which asserted the opposite).
+  it("fetch brings back diagnostics from every machine, the bootstrap one included (T-252 b3-0e)", () => {
     const { dir, log, env } = cloudRun("fetch");
+    writeFileSync(join(dir, "bootstrap.addrs"), "/ip4/198.51.100.1/tcp/19000/p2p/12D3KooWFake\n");
     const r = sh("loadtest.sh", ["fetch", "--run-dir", dir], env);
     expect(r.code, r.err).toBe(0);
     const scps = lines(join(log, "scp.args"));
-    expect(scps).toHaveLength(1);
-    expect(scps[0]).toContain("root@198.51.100.2:");
+    expect(scps.some((s) => s.includes("root@198.51.100.1:")), "from the bootstrap machine").toBe(true);
+    expect(scps.some((s) => s.includes("root@198.51.100.2:")), "from the worker").toBe(true);
+    const all = scripts(log);
+    const boot = all.find((x) => x.includes("bootstrap.txt"));
+    expect(boot, "a diag script on the bootstrap machine").toBeDefined();
+    for (const what of ["rotifer-node-status", "nft list counters table inet rotifer", "nft list chain inet rotifer input",
+      "ss -ltn", "sport = :19000", "journalctl -u rotifer-p2p"]) {
+      expect(boot, what).toContain(what);
+    }
+    const worker = all.find((x) => /node-host\.sh" +'diag'/.test(x));
+    expect(worker, "node-host diag on the worker").toBeDefined();
+    expect(worker).toContain("'--bootstrap' '/ip4/198.51.100.1/tcp/19000/p2p/12D3KooWFake'");
     expect(r.err).not.toContain("fetch failed");
+  });
+
+  it("start passes once every worker's nodes are connected, and says so (T-252 b3-0e)", () => {
+    const c = cloudRun("connect-ok", "CLI=/usr/local/bin/rotifer\n");
+    const r = sh("loadtest.sh", start(c.dir, "19100"), { ...c.env, LOADTEST_CONNECT_POLL_SECONDS: "0.2" });
+    expect(r.code, r.err).toBe(0);
+    expect(r.out).toContain("start: nodes connected: t1-w1 10/10");
+    expect(existsSync(join(c.log, "scp.args")), "nothing fetched").toBe(false);
+  });
+
+  it("start goes on with a warning when only some nodes connected (T-252 b3-0e)", () => {
+    const c = cloudRun("connect-some", "CLI=/usr/local/bin/rotifer\n");
+    const r = sh("loadtest.sh", [...start(c.dir, "19100"), "--connect-seconds", "1"], {
+      ...c.env, FAKE_CONNECTED: "4 10", LOADTEST_CONNECT_POLL_SECONDS: "0.2",
+    });
+    expect(r.code, r.err).toBe(0);
+    expect(r.err).toContain("not every node connected within 1 s: t1-w1 4/10");
+  });
+
+  for (const [probe, says] of [
+    ["no-answer", "TCP from t1-w1 to 198.51.100.1:19000 gets no answer in 5 s: something on the way drops it"],
+    ["refused", "TCP from t1-w1 to 198.51.100.1:19000 is refused: the machine answers, but nothing accepts on that port"],
+    ["open", "TCP from t1-w1 to 198.51.100.1:19000 gets through, so the nodes' own dial or handshake fails"],
+  ] as const) {
+    it(`start fails when no node connects in time, and tells why: TCP ${probe} (T-252 b3-0e)`, () => {
+      const c = cloudRun(`connect-none-${probe}`, "CLI=/usr/local/bin/rotifer\n");
+      const t0 = Date.now();
+      const r = sh("loadtest.sh", [...start(c.dir, "19100"), "--connect-seconds", "2"], {
+        ...c.env, FAKE_CONNECTED: "0 10", FAKE_PROBE: probe, LOADTEST_CONNECT_POLL_SECONDS: "0.2",
+      });
+      expect(r.code).toBe(1);
+      expect(Date.now() - t0, "within the connect check, not a 20-minute run").toBeLessThan(20_000);
+      expect(r.err).toContain("no node connected within 2 s on: t1-w1 (connected of started: t1-w1 0/10)");
+      expect(r.err).toContain(says);
+      expect(r.err).toContain("run down");
+      // It fetched the diagnostics before failing, the bootstrap machine's too.
+      const scps = lines(join(c.log, "scp.args"));
+      expect(scps.some((s) => s.includes("root@198.51.100.1:"))).toBe(true);
+      expect(scripts(c.log).some((x) => x.includes("nft list counters table inet rotifer"))).toBe(true);
+    });
+  }
+});
+
+describe("node-host.sh connected, probe and diag (T-252 b3-0e)", () => {
+  const servers: Server[] = [];
+  afterAll(() => Promise.all(servers.map((s) => new Promise<void>((r) => s.close(() => r())))));
+
+  /** A node home whose control API answers /status with these connections. */
+  async function node(root: string, i: number, connections: { inbound: number; outbound: number } | null) {
+    const home = join(root, `node-${i}`);
+    mkdirSync(join(home, ".rotifer"), { recursive: true });
+    const server = createServer((req, res) => {
+      if (connections === null) return void req.socket.destroy();
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ peerId: `12D3KooWNode${i}`, connections, limits: {}, denials: { blocked: 0 }, secret: "x" }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    servers.push(server);
+    const port = (server.address() as AddressInfo).port;
+    writeFileSync(join(home, ".rotifer", "daemon.json"), JSON.stringify({ port, token: "control-token-not-shown", pid: 1 }));
+    writeFileSync(join(home, ".rotifer", "daemon.log"), `daemon of node ${i}\n`);
+    writeFileSync(join(home, "start.log"), `start of node ${i}\n`);
+    return `m\t${i}\t${home}\t${19100 + i}\t12D3KooWNode${i}\t/ip4/127.0.0.1/tcp/${19100 + i}/p2p/12D3KooWNode${i}\n`;
+  }
+  async function root(tag: string, conns: Array<{ inbound: number; outbound: number } | null>) {
+    const dir = join(ROOT, `nh-${tag}`);
+    mkdirSync(dir, { recursive: true });
+    let tsv = "machine\tnode\thome\tport\tpeerId\taddr\n";
+    for (let i = 0; i < conns.length; i++) tsv += await node(dir, i + 1, conns[i]);
+    writeFileSync(join(dir, "nodes.tsv"), tsv);
+    return dir;
+  }
+  const run = (args: string[]) =>
+    new Promise<{ code: number; out: string; err: string }>((resolve) => {
+      const child = spawn("bash", [join(DIR, "node-host.sh"), ...args]);
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => (out += d));
+      child.stderr.on("data", (d) => (err += d));
+      child.on("close", (code) => resolve({ code: code ?? -1, out, err }));
+    });
+
+  it("connected counts the nodes with a connection; one that does not answer is not connected", async () => {
+    const dir = await root("connected", [{ inbound: 0, outbound: 1 }, { inbound: 0, outbound: 0 }, null, { inbound: 3, outbound: 0 }]);
+    const r = await run(["connected", "--root", dir]);
+    expect(r.code, r.err).toBe(0);
+    expect(r.out.trim()).toBe("2 4");
+  });
+
+  it("probe tells an open port from a refused one", async () => {
+    const open = createServer();
+    await new Promise<void>((r) => open.listen(0, "127.0.0.1", () => r()));
+    servers.push(open);
+    const port = (open.address() as AddressInfo).port;
+    const closed = createServer();
+    await new Promise<void>((r) => closed.listen(0, "127.0.0.1", () => r()));
+    const dead = (closed.address() as AddressInfo).port;
+    await new Promise<void>((r) => closed.close(() => r()));
+    const r = await run(["probe", "--bootstrap", `/ip4/127.0.0.1/tcp/${port}/p2p/12D3KooWA`, "--bootstrap", `/ip4/127.0.0.1/tcp/${dead}/p2p/12D3KooWB`]);
+    expect(r.code, r.err).toBe(0);
+    expect(r.out.trim().split("\n")).toEqual([
+      `/ip4/127.0.0.1/tcp/${port}/p2p/12D3KooWA\topen`,
+      `/ip4/127.0.0.1/tcp/${dead}/p2p/12D3KooWB\trefused`,
+    ]);
+  });
+
+  it("diag copies each node's logs and counters, and no control token", async () => {
+    const dir = await root("diag", [{ inbound: 0, outbound: 0 }, null]);
+    const out = join(ROOT, "nh-diag-out");
+    const r = await run(["diag", "--root", dir, "--machine", "m", "--out", out, "--bootstrap", "/ip4/127.0.0.1/tcp/9/p2p/12D3KooWB"]);
+    expect(r.code, r.err).toBe(0);
+    const d = join(out, "diag");
+    expect(readFileSync(join(d, "node-1.daemon.log"), "utf-8")).toBe("daemon of node 1\n");
+    expect(readFileSync(join(d, "node-2.start.log"), "utf-8")).toBe("start of node 2\n");
+    expect(JSON.parse(readFileSync(join(d, "node-1.status.json"), "utf-8")).connections).toEqual({ inbound: 0, outbound: 0 });
+    expect(JSON.parse(readFileSync(join(d, "node-2.status.json"), "utf-8"))).toEqual({ answered: false });
+    const machine = readFileSync(join(d, "machine.txt"), "utf-8");
+    expect(machine).toContain("/ip4/127.0.0.1/tcp/9/p2p/12D3KooWB\trefused");
+    const every = ["machine.txt", "node-1.status.json", "node-2.status.json", "node-1.daemon.log", "node-1.start.log"]
+      .map((f) => readFileSync(join(d, f), "utf-8")).join("\n");
+    expect(every).not.toContain("control-token-not-shown");
+    expect(every, "only the named /status fields").not.toContain('"secret"');
+  });
+
+  it("diag on a machine where no node was started still writes what it can", async () => {
+    const out = join(ROOT, "nh-diag-none-out");
+    const r = await run(["diag", "--root", join(ROOT, "nh-nothing"), "--machine", "m", "--out", out]);
+    expect(r.code, r.err).toBe(0);
+    expect(readFileSync(join(out, "diag", "machine.txt"), "utf-8")).toContain("no node was started here");
   });
 });
 

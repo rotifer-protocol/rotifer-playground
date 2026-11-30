@@ -40,6 +40,19 @@ Commands (every flag shown is required unless marked optional):
       Look V2ID up in the network from node I (DHT and gossip). Appends the
       latency and whether it was found to OUT/search.jsonl.
 
+  connected --root DIR
+      Print "CONNECTED TOTAL": the started nodes with at least one
+      connection, and all of them.
+
+  probe   --bootstrap MULTIADDR ...
+      One TCP connection to each /ip4/IP/tcp/PORT address: prints
+      "ADDR<TAB>open", "refused" or "no-answer" (nothing back in 5 s).
+
+  diag    --root DIR --out DIR [--bootstrap MULTIADDR ...]
+      Why nodes did not connect, into OUT/diag: each node's start.log,
+      daemon.log and /status counters, a TCP probe of each bootstrap
+      address, this machine's TCP connections to it, listening sockets.
+
   stop    --cli PATH --root DIR
       Stop every node started under DIR.
 
@@ -309,8 +322,105 @@ cmd_stop() {
 	printf 'stopped the nodes under %s\n' "$FLAG_root"
 }
 
+# connected: "CONNECTED TOTAL": how many started nodes have at least one
+# connection, of how many. A node that does not answer counts as not
+# connected. With --no-mdns and a fresh peer store a node meets no one but
+# through its bootstrap node, so one connection means it reached it.
+cmd_connected() {
+	parse_flags "$@"
+	require root
+	[[ -f "$FLAG_root/nodes.tsv" ]] || die "no $FLAG_root/nodes.tsv: start nodes under --root $FLAG_root first"
+	local node home peer n=0 c=0 body
+	while IFS=$'\t' read -r node home peer; do
+		n=$((n + 1))
+		if body="$(daemon_call "$home" GET /status 2>/dev/null)" &&
+			jq -e '((.connections.inbound // 0) + (.connections.outbound // 0)) > 0' >/dev/null 2>&1 <<<"$body"; then
+			c=$((c + 1))
+		fi
+	done < <(started_nodes)
+	printf '%s %s\n' "$c" "$n"
+}
+
+# tcp_state IP PORT: "open", "refused" (the host answered: nothing accepts
+# there, or a firewall rejects) or "no-answer" (dropped on the way, 5 s).
+# Plain bash, no timeout(1): macOS has none.
+tcp_state() {
+	local rc=0 pid killer
+	# Both in the background with their output away from ours: under $(...)
+	# a left-over sleep holding stdout would hold the caller for 5 s.
+	(exec 3<>"/dev/tcp/$1/$2") >/dev/null 2>&1 &
+	pid=$!
+	(sleep 5 && kill "$pid") >/dev/null 2>&1 &
+	killer=$!
+	wait "$pid" 2>/dev/null || rc=$?
+	kill "$killer" 2>/dev/null || true
+	wait "$killer" 2>/dev/null || true
+	if ((rc == 0)); then echo open; elif ((rc > 128)); then echo no-answer; else echo refused; fi
+}
+
+# probe --bootstrap ADDR ...: "ADDR<TAB>STATE" for each, STATE as tcp_state.
+cmd_probe() {
+	parse_flags "$@"
+	((${#BOOTSTRAP[@]})) || die "missing --bootstrap MULTIADDR"
+	probe_addrs "${BOOTSTRAP[@]}"
+}
+probe_addrs() {
+	local a ip port
+	for a in "$@"; do
+		[[ "$a" =~ ^/ip4/([0-9.]+)/tcp/([0-9]+)(/|$) ]] || {
+			printf '%s\tnot-ip4-tcp\n' "$a"
+			continue
+		}
+		ip="${BASH_REMATCH[1]}" port="${BASH_REMATCH[2]}"
+		printf '%s\t%s\n' "$a" "$(tcp_state "$ip" "$port")"
+	done
+}
+
+# diag --root DIR --out DIR [--bootstrap ADDR ...]: what is needed to tell
+# why nodes did not connect, into OUT/diag: each node's start.log and
+# daemon.log, its /status counters, this machine's TCP state towards each
+# bootstrap address, and a TCP probe of each. Writes what it can; never fails
+# on a node that is gone.
+cmd_diag() {
+	parse_flags "$@"
+	require root out
+	local d="$FLAG_out/diag" node home peer body a
+	mkdir -p "$d"
+	{
+		printf '# diag of %s, %s\n' "${FLAG_machine:-this machine}" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+		if [[ ! -f "$FLAG_root/nodes.tsv" ]]; then printf 'no %s/nodes.tsv: no node was started here\n' "$FLAG_root"; fi
+		if ((${#BOOTSTRAP[@]})); then
+			printf '\n## TCP probe of each bootstrap address (open / refused / no-answer in 5 s)\n'
+			probe_addrs "${BOOTSTRAP[@]}"
+			printf '\n## TCP connections from here to each bootstrap address, by state\n'
+			for a in "${BOOTSTRAP[@]}"; do
+				[[ "$a" =~ ^/ip4/([0-9.]+)/tcp/([0-9]+)(/|$) ]] || continue
+				printf '%s:%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+				if command -v ss >/dev/null 2>&1; then
+					ss -tan "( dst ${BASH_REMATCH[1]} and dport = :${BASH_REMATCH[2]} )" 2>&1 | awk 'NR > 1 { print "  " $1 }' | sort | uniq -c
+				else
+					echo "  (no ss on this machine)"
+				fi
+			done
+		fi
+		printf '\n## listening TCP sockets\n'
+		if command -v ss >/dev/null 2>&1; then ss -ltn 2>&1; else echo "(no ss on this machine)"; fi
+	} >"$d/machine.txt" 2>&1
+	[[ -f "$FLAG_root/nodes.tsv" ]] || return 0
+	while IFS=$'\t' read -r node home peer; do
+		cp "$home/start.log" "$d/node-$node.start.log" 2>/dev/null || true
+		# The last 2 MB: a node that loops on an error writes a lot.
+		tail -c 2000000 "$home/.rotifer/daemon.log" >"$d/node-$node.daemon.log" 2>/dev/null || true
+		if body="$(daemon_call "$home" GET /status 2>/dev/null)" && jq -e '.peerId' >/dev/null 2>&1 <<<"$body"; then
+			jq -c '{peerId, connections, limits, denials, roles, announcedAddrs, nat}' <<<"$body" >"$d/node-$node.status.json" 2>/dev/null || true
+		else
+			echo '{"answered": false}' >"$d/node-$node.status.json"
+		fi
+	done < <(started_nodes)
+}
+
 case "${1:-}" in
-start | collect | announce | search | stop)
+start | collect | announce | search | stop | connected | probe | diag)
 	c="$1"
 	shift
 	"cmd_$c" "$@"

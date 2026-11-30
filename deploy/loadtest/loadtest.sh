@@ -45,9 +45,13 @@ Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
       commit SHA, as the official nodes run it, listening on --bootstrap-port.
 
   start   --run-dir DIR --nodes-per-machine N --first-port P --batch-size K --batch-pause S
+          [--connect-seconds T]
       Start N nodes (1..10) on every worker, K at a time, S seconds apart,
       each bootstrapping from the bootstrap machines only. cloud: the ports
       P..P+N-1 and the bootstrap addresses must be inside up's P..Q.
+      Then wait up to T seconds (60) for the nodes to connect: if a worker
+      has no connected node by then, start fetches the diagnostics, says
+      whether TCP to the bootstrap port gets through, and exits 1.
 
   run     --run-dir DIR --announcements A --interval-seconds S
           --collect-seconds C --settle-seconds X
@@ -56,8 +60,10 @@ Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
       every C seconds; keep collecting X seconds after the last one.
 
   fetch   --run-dir DIR
-      Copy every worker's results into DIR/results/<machine>/ (cloud
-      bootstrap machines run deploy/p2p-server and collect nothing).
+      Copy every machine's results into DIR/results/<machine>/, with a
+      diag/ folder from each: node logs, /status counters, a TCP probe of
+      the bootstrap port; from a cloud bootstrap machine its node status,
+      nftables counters and rules, listening sockets and node log.
 
   down    --run-dir DIR
       fetch, stop the nodes, delete every machine of the run, then count
@@ -119,7 +125,7 @@ parse_flags() {
 			--image | --ssh-key-ref | --ssh-key-file | --operator-ip | --port-from | --port-to | --cli | --cli-version | \
 			--deploy-commit | --bootstrap-quota-bytes | --nodes-per-machine | --first-port | --batch-size | --batch-pause | \
 			--announcements | --interval-seconds | --collect-seconds | --settle-seconds | --at | --max-machines | \
-			--bootstrap-port)
+			--bootstrap-port | --connect-seconds)
 			[[ $# -ge 2 && "$2" != --* ]] || die "$1 needs a value"
 			local name="${1#--}"
 			printf -v "FLAG_${name//-/_}" '%s' "$2"
@@ -347,6 +353,8 @@ cmd_start() {
 	require_int first-port 1024 65000
 	require_int batch-size 1 "$NODES_MAX"
 	require_int batch-pause 0 3600
+	FLAG_connect_seconds="${FLAG_connect_seconds:-60}"
+	require_int connect-seconds 1 3600
 	[[ -n "${CLI:-}" ]] || die "run install first"
 	if [[ "$PROVIDER" != local ]]; then
 		local last=$((FLAG_first_port + FLAG_nodes_per_machine - 1))
@@ -374,6 +382,8 @@ cmd_start() {
 	boot="$(bootstrap_addrs)" || exit 1
 	while IFS= read -r addr_line; do if [[ -n "$addr_line" ]]; then addrs+=("$addr_line"); fi; done <<<"$boot"
 	((${#addrs[@]})) || die "no bootstrap address: the run has no bootstrap machine"
+	# For diag, which may run when the bootstrap machines no longer answer.
+	printf '%s\n' "${addrs[@]}" >"$RUN_DIR/bootstrap.addrs"
 	for a in "${addrs[@]}"; do bflags+=" --bootstrap '$a'"; done
 	while IFS=$'\t' read -r name id ip role _; do
 		if [[ "$PROVIDER" == local ]]; then
@@ -387,6 +397,119 @@ cmd_start() {
 		idx=$((idx + 1))
 	done < <(machines worker)
 	printf 'start: nodes up on every worker\n'
+	connect_check "$FLAG_connect_seconds"
+}
+
+# connect_check SECONDS: wait until every node of every worker has a
+# connection, polling every LOADTEST_CONNECT_POLL_SECONDS (5). 60 s by
+# default: a node dials its bootstrap node 5 s after starting at the latest
+# and, when that fails, again after 1, 2, 4, 8 and 16 s (outbound.rs,
+# KEEPER_*), so 60 s holds five tries even for the last node started; on
+# 127.0.0.1 every node is connected within 2 s. A worker with no connected
+# node by then fails start (11-30, b3-0e: 0 connections all run long, found
+# only by the report 20 minutes later). Some but not all connected: a
+# warning, and the run goes on.
+connect_check() {
+	local secs="$1" deadline name id ip role line c t i
+	local names=() ips=() summary zero pending
+	while IFS=$'\t' read -r name id ip role _; do
+		names+=("$name")
+		ips+=("$ip")
+	done < <(machines worker)
+	deadline=$(($(date +%s) + secs))
+	while :; do
+		summary="" zero="" pending=0
+		for i in "${!names[@]}"; do
+			line="$(on "${names[$i]}" "${ips[$i]}" "\"\$MACHINE_HOME/$REMOTE_ROOT/node-host.sh\" connected --root \"\$MACHINE_HOME/$REMOTE_ROOT\"" 2>/dev/null || true)"
+			if [[ "$line" =~ ^([0-9]+)\ ([0-9]+)$ ]]; then
+				c="${BASH_REMATCH[1]}" t="${BASH_REMATCH[2]}"
+			else
+				c=0 t="?"
+			fi
+			summary+=" ${names[$i]} $c/$t"
+			((c > 0)) || zero+=" ${names[$i]}"
+			[[ "$c" == "$t" ]] || pending=1
+		done
+		((pending)) || break
+		(($(date +%s) < deadline)) || break
+		sleep "${LOADTEST_CONNECT_POLL_SECONDS:-5}"
+	done
+	if [[ -z "$zero" ]]; then
+		printf 'start: nodes connected:%s\n' "$summary"
+		((pending == 0)) || log "not every node connected within $secs s:$summary (the run goes on)"
+		return 0
+	fi
+	# Why: TCP from each worker with no connected node to each bootstrap
+	# address. That splits the network path from the nodes themselves.
+	local why="" addr state baddr bip bport bname bdiag
+	local boot=()
+	while IFS= read -r line; do if [[ -n "$line" ]]; then boot+=(--bootstrap "$line"); fi; done <"$RUN_DIR/bootstrap.addrs"
+	bname="$(machines bootstrap | awk -F'\t' 'NR == 1 { print $1 }')"
+	bdiag="results/$bname/diag/bootstrap.txt"
+	if [[ "$PROVIDER" == local ]]; then bdiag="results/$bname/diag/"; fi
+	for name in $zero; do
+		ip="$(machines worker | awk -F'\t' -v n="$name" '$1 == n { print $3 }')"
+		while IFS=$'\t' read -r addr state; do
+			[[ -n "$addr" ]] || continue
+			baddr="${addr#/ip4/}"
+			bip="${baddr%%/*}"
+			bport="${baddr#*/tcp/}"
+			bport="${bport%%/*}"
+			case "$state" in
+			open) why+="
+  TCP from $name to $bip:$bport gets through, so the nodes' own dial or handshake fails:
+    see results/$name/diag/node-*.daemon.log and node-*.status.json" ;;
+			refused) why+="
+  TCP from $name to $bip:$bport is refused: the machine answers, but nothing accepts on that port
+    (its node is down or listens elsewhere): see $bdiag" ;;
+			no-answer) why+="
+  TCP from $name to $bip:$bport gets no answer in 5 s: something on the way drops it, the
+    cloud firewall or the bootstrap machine's nftables (see $bdiag)" ;;
+			*) why+="
+  TCP from $name to $addr: could not be probed ($state)" ;;
+			esac
+		done < <(host_cmd "$name" "$ip" probe ${boot[@]+"${boot[@]}"} 2>/dev/null || true)
+	done
+	[[ -n "$why" ]] || why="
+  the TCP probe from the workers did not run (ssh failed?)"
+	fetch_all || log "fetching the diagnostics failed"
+	die "no node connected within $secs s on:$zero (connected of started:$summary).$why
+  Diagnostics: $RUN_DIR/results. The machines are still billed: run down."
+}
+
+# diag_all: every machine writes what is needed to tell why nodes did not
+# connect into its REMOTE_OUT/diag (node-host.sh diag); a cloud bootstrap
+# machine, which runs deploy/p2p-server, its node status, firewall and log.
+diag_all() {
+	local name id ip role line boot=()
+	if [[ -f "$RUN_DIR/bootstrap.addrs" ]]; then
+		while IFS= read -r line; do if [[ -n "$line" ]]; then boot+=(--bootstrap "$line"); fi; done <"$RUN_DIR/bootstrap.addrs"
+	fi
+	while IFS=$'\t' read -r name id ip role _; do
+		if [[ "$PROVIDER" != local && "$role" == bootstrap ]]; then
+			on "$name" "$ip" "$(bootstrap_diag_script)" || log "diag failed on $name"
+		else
+			host_cmd "$name" "$ip" diag ${boot[@]+"${boot[@]}"} || log "diag failed on $name"
+		fi
+	done < <(machines)
+}
+
+bootstrap_diag_script() {
+	cat <<EOF
+d="\$MACHINE_HOME/$REMOTE_OUT/diag"; mkdir -p "\$d"
+{
+echo "# diag of a bootstrap machine (deploy/p2p-server), \$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+echo; echo "## rotifer-node-status"; rotifer-node-status 2>&1
+echo; echo "## services"; systemctl is-active rotifer-p2p.service rotifer-firewall.service rotifer-quota.timer 2>&1
+echo; echo "## listening TCP sockets"; ss -ltn 2>&1
+echo; echo "## TCP connections on port ${BOOTSTRAP_PORT:-0}, by state"; ss -tan "( sport = :${BOOTSTRAP_PORT:-0} )" 2>&1 | awk 'NR > 1 { print \$1 }' | sort | uniq -c
+echo; echo "## established on port ${BOOTSTRAP_PORT:-0}"; ss -tn state established "( sport = :${BOOTSTRAP_PORT:-0} )" 2>&1
+echo; echo "## nftables counters (table inet rotifer): p2p_*_drops are the per-IP limits"; nft list counters table inet rotifer 2>&1
+echo; echo "## nftables input chain"; nft list chain inet rotifer input 2>&1
+echo; echo "## nftables output chain"; nft list chain inet rotifer output 2>&1
+echo; echo "## node log (journalctl -u rotifer-p2p, last 300 lines)"; journalctl -u rotifer-p2p -n 300 --no-pager 2>&1
+} >"\$d/bootstrap.txt" 2>&1
+EOF
 }
 
 # host_cmd <name> <ip> <node-host args...>: node-host.sh on that machine,
@@ -478,10 +601,9 @@ cmd_fetch() {
 fetch_all() {
 	local name id ip role
 	mkdir -p "$RUN_DIR/results"
+	diag_all
 	while IFS=$'\t' read -r name id ip role _; do
-		# In the cloud, bootstrap machines run deploy/p2p-server and are not
-		# sampled: nothing to copy.
-		if [[ "$PROVIDER" != local && "$role" == bootstrap ]]; then continue; fi
+		# Cloud bootstrap machines are not sampled; what they hold is diag/.
 		provider_fetch "$ip" "$name" "$REMOTE_OUT" "$RUN_DIR/results/$name" || log "fetch failed on $name"
 	done < <(machines)
 	if [[ -f "$RUN_DIR/clocks.jsonl" ]]; then cp "$RUN_DIR/clocks.jsonl" "$RUN_DIR/results/clocks.jsonl"; fi

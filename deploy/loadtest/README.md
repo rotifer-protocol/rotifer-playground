@@ -137,6 +137,39 @@ stop the bill, not the power-off: keep the computer that ran `up` awake, or
 run `down` yourself. Deleting from the machine itself would need the token
 on it, so it is not done.
 
+## When nodes do not connect
+
+After starting the nodes, `start` waits up to `--connect-seconds` (60) for
+every node of every worker to have a connection. A node dials its bootstrap
+node at most 5 s after it starts and, while that fails, again after 1, 2, 4,
+8 and 16 s, so 60 s gives the last node started five tries; on 127.0.0.1
+every node connects within 2 s.
+
+- Every node connected: `start: nodes connected: <worker> 10/10`.
+- Some connected on every worker: a warning, and the run goes on.
+- A worker with no connected node: `start` fetches the diagnostics and
+  exits 1, without a 20-minute run of zeros (b3-0e, 11-30). The message
+  says, for each bootstrap address, what a TCP connection from that worker
+  got:
+  - **no answer in 5 s**: something on the way drops it, the provider's
+    firewall or the bootstrap machine's nftables;
+  - **refused**: the bootstrap machine answers, but nothing listens on that
+    port;
+  - **gets through**: the network is fine, the nodes' own dial or handshake
+    fails.
+
+The machines stay up after a failed `start`: run `down`.
+
+`fetch` (and `down`, which fetches first) brings back a `diag/` folder from
+every machine, the cloud bootstrap machines included:
+
+| Machine | `diag/` holds |
+|---|---|
+| every one running `node-host.sh` | `machine.txt` (TCP probe of each bootstrap address, the TCP states towards it, the listening sockets), and per node `node-N.daemon.log` (last 2 MB), `node-N.start.log`, `node-N.status.json` (peer ID, connections, limits, denials, roles, announced addresses, NAT; no token) |
+| cloud bootstrap (`deploy/p2p-server`) | `bootstrap.txt`: `rotifer-node-status`, the three services, listening sockets, TCP states on the bootstrap port, the nftables counters (`p2p_*_drops` are the per-IP limits) and rules, the last 300 lines of the node's journal |
+
+The node-side checks are `node-host.sh connected`, `probe` and `diag`.
+
 ## How collection works
 
 Each node keeps the last 1024 accepted announcements in `/received`

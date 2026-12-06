@@ -132,6 +132,21 @@ struct StoredProvider {
     holder: Option<Holder>,
 }
 
+/// What [`GeneStore::memory`] counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreMemory {
+    /// Value records held.
+    pub records: usize,
+    /// Provider entries held, over all keys.
+    pub providers: usize,
+    /// Heap payload plus struct sizes, in bytes.
+    pub bytes: usize,
+}
+
+/// A `Multiaddr`'s heap beyond its bytes: the `Arc` counters (16) and the
+/// `Vec` header (24) it points to.
+pub(super) const MULTIADDR_HEAP: usize = 40;
+
 /// The node's Kademlia store. See the module docs.
 #[derive(Debug)]
 pub struct GeneStore {
@@ -244,6 +259,42 @@ impl GeneStore {
     pub fn record_counts(&self) -> (usize, usize) {
         let held = self.records.values().filter_map(|s| s.holder.as_ref());
         held.fold((0, 0), |(r, a), h| if h.is_registered() { (r + 1, a) } else { (r, a + 1) })
+    }
+
+    /// What the store holds and the bytes it takes (T-252 ①, P2P RFC §9.1's
+    /// "DHT store"): every entry's heap payload (keys, values, the decoded
+    /// announcement, addresses, holder names) plus the size of its structs.
+    /// Allocator slack and the hash tables' spare capacity are not counted.
+    pub fn memory(&self) -> StoreMemory {
+        let holder_bytes = |h: &Option<Holder>| match h {
+            Some(Holder::Registered { iss, sub }) => iss.len() + sub.len(),
+            _ => 0,
+        };
+        let mut bytes = 0usize;
+        for (key, s) in &self.records {
+            let a = &s.valid.announcement;
+            let announcement =
+                a.gene_id.len() + a.name.len() + a.domain.len() + a.fidelity.len() + a.ir_spec.len() + a.version.len();
+            bytes += size_of::<RecordKey>()
+                + size_of::<StoredRecord>()
+                + key.as_ref().len()
+                + s.record.key.as_ref().len()
+                + s.record.value.len()
+                + announcement
+                + s.valid.announcement_bytes.len()
+                + s.valid.canonical.len()
+                + holder_bytes(&s.holder);
+        }
+        let mut providers = 0usize;
+        for (key, entries) in &self.providers {
+            bytes += size_of::<RecordKey>() + size_of::<Vec<StoredProvider>>() + key.as_ref().len();
+            for e in entries {
+                providers += 1;
+                let addrs: usize = e.record.addresses.iter().map(|a| a.as_ref().len() + MULTIADDR_HEAP).sum();
+                bytes += size_of::<StoredProvider>() + e.record.key.as_ref().len() + addrs + holder_bytes(&e.holder);
+            }
+        }
+        StoreMemory { records: self.records.len(), providers, bytes }
     }
 
     fn insert_record(&mut self, key: RecordKey, valid: ValidRecord, holder: Option<Holder>, now_ms: u64, now: Instant) {
@@ -416,6 +467,35 @@ mod tests {
 
     fn provider(n: u32, peer: PeerId) -> ProviderRecord {
         ProviderRecord::new(gene_record::provider_key(&gene(n)).unwrap(), peer, Vec::new())
+    }
+
+    #[test]
+    fn memory_counts_what_the_store_holds() {
+        let key = Keypair::generate_ed25519();
+        let mut store = GeneStore::new(PeerId::random());
+        assert_eq!(store.memory(), StoreMemory::default(), "an empty store holds nothing");
+        let rec = signed(&key, 1, NOW_MS - 1000);
+        let (key_len, value_len) = (rec.key.as_ref().len(), rec.value.len());
+        assert_eq!(store.admit_record(rec, NOW_MS, Instant::now(), anonymous), Admission::Stored);
+        let one = store.memory();
+        assert_eq!((one.records, one.providers), (1, 0));
+        // At least the key twice (map and record), the canonical value twice
+        // (record and parsed copy) and the structs; the canonical value is the
+        // signed value less any extra fields, so never longer than it.
+        assert!(one.bytes >= 2 * key_len + size_of::<StoredRecord>(), "{one:?}");
+        assert!(one.bytes <= 2 * key_len + 4 * value_len + size_of::<StoredRecord>() + size_of::<RecordKey>() + 512, "{one:?}");
+        let peer = PeerId::random();
+        let mut entry = provider(1, peer);
+        entry.addresses = vec!["/ip4/203.0.113.7/tcp/9878".parse().unwrap()];
+        let addr_len = entry.addresses[0].as_ref().len();
+        assert_eq!(store.admit_provider(entry, Instant::now(), anonymous(&peer)), ProviderAdmission::Stored);
+        let two = store.memory();
+        assert_eq!((two.records, two.providers), (1, 1));
+        assert_eq!(
+            two.bytes - one.bytes,
+            size_of::<RecordKey>() + size_of::<Vec<StoredProvider>>() + 34 + size_of::<StoredProvider>() + 34 + addr_len + MULTIADDR_HEAP,
+            "a provider key (34 bytes, in the map and the record) and one address"
+        );
     }
 
     #[test]

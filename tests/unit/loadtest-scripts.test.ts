@@ -1447,3 +1447,58 @@ describe("vultr: list, retries and create on the real answer's shape", () => {
   });
 });
 
+
+describe("node-host.sh collect: memory (T-252 ①)", () => {
+  const servers: Server[] = [];
+  afterAll(() => Promise.all(servers.map((s) => new Promise<void>((r) => s.close(() => r())))));
+
+  const MEMORY = {
+    routingTable: { entries: 12, bytes: 4_000 },
+    dhtStore: { records: 3, providers: 5, bytes: 9_000 },
+    messageCache: { receivedMessages: 40, receivedBytes: 30_000, gossipMessagesEstimate: 50, gossipBytesEstimate: 70_000 },
+    totalBytes: 113_000,
+  };
+
+  /** Node `i` under `dir`: its control API answers /status (with `memory` unless null) and /received; its pid is `pid`. */
+  async function node(dir: string, i: number, pid: number, memory: typeof MEMORY | null): Promise<string> {
+    const home = join(dir, `node-${i}`);
+    mkdirSync(join(home, ".rotifer"), { recursive: true });
+    const server = createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      if (req.url === "/received") return void res.end(JSON.stringify({ announcements: [] }));
+      res.end(JSON.stringify({ peerId: `12D3KooWNode${i}`, connections: { inbound: 1, outbound: 1 }, ...(memory ? { memory } : {}) }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    servers.push(server);
+    const port = (server.address() as AddressInfo).port;
+    writeFileSync(join(home, ".rotifer", "daemon.json"), JSON.stringify({ port, token: "t", pid }));
+    return `m\t${i}\t${home}\t${19100 + i}\t12D3KooWNode${i}\t/ip4/127.0.0.1/tcp/${19100 + i}/p2p/12D3KooWNode${i}\n`;
+  }
+
+  it("records the node's P2P memory, and RssAnon and PSS from /proc, null where /proc has none", async () => {
+    const dir = join(ROOT, "nh-collect-mem");
+    const proc = join(dir, "proc");
+    // Linux /proc files of pid 4242 as the kernel writes them (trimmed); pid 4343 has none (macOS, or gone).
+    mkdirSync(join(proc, "4242"), { recursive: true });
+    writeFileSync(join(proc, "4242", "status"), "Name:\tnode\nVmRSS:\t   41000 kB\nRssAnon:\t   25000 kB\nRssFile:\t   16000 kB\n");
+    writeFileSync(join(proc, "4242", "smaps_rollup"), "00400000-7ffd [rollup]\nRss:               41000 kB\nPss:               33000 kB\nPss_Anon:          25000 kB\n");
+    const tsv = "machine\tnode\thome\tport\tpeerId\taddr\n" + (await node(dir, 1, 4242, MEMORY)) + (await node(dir, 2, 4343, null));
+    writeFileSync(join(dir, "nodes.tsv"), tsv);
+    const out = join(dir, "out");
+    // Not spawnSync: the fake nodes answer from this process's event loop.
+    const r = await new Promise<{ code: number; err: string }>((resolve) => {
+      const child = spawn("bash", [join(DIR, "node-host.sh"), "collect", "--root", dir, "--machine", "m", "--out", out], {
+        env: { ...process.env, PROC_ROOT: proc },
+      });
+      let err = "";
+      child.stderr.on("data", (d) => (err += d));
+      child.on("close", (code) => resolve({ code: code ?? -1, err }));
+    });
+    expect(r.code, r.err).toBe(0);
+    const lines = readFileSync(join(out, "status.jsonl"), "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(lines).toHaveLength(2);
+    // Pss_Anon is not Pss: only the "Pss:" line counts.
+    expect(lines[0]).toMatchObject({ node: 1, ok: true, rssAnonKb: 25_000, pssKb: 33_000, p2pMemory: MEMORY });
+    expect(lines[1]).toMatchObject({ node: 2, ok: true, rssAnonKb: null, pssKb: null, p2pMemory: null });
+  });
+});

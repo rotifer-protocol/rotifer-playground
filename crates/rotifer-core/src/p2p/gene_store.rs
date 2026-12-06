@@ -132,6 +132,28 @@ struct StoredProvider {
     holder: Option<Holder>,
 }
 
+/// What [`GeneStore::memory`] counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreMemory {
+    /// Value records held.
+    pub records: usize,
+    /// Provider entries held, over all keys.
+    pub providers: usize,
+    /// Heap payload plus the maps' and vectors' reserved slots, in bytes.
+    pub bytes: usize,
+}
+
+/// A `HashMap` of `capacity` slots of `entry` bytes: the slots, whole, and
+/// hashbrown's control bytes (one per bucket, buckets = capacity × 8⁄7, plus a
+/// group of 16). Empty maps allocate nothing.
+pub(super) fn map_heap(capacity: usize, entry: usize) -> usize {
+    if capacity == 0 { 0 } else { capacity * entry + capacity * 8 / 7 + 16 }
+}
+
+/// A `Multiaddr`'s heap beyond its bytes: the `Arc` counters (16) and the
+/// `Vec` header (24) it points to.
+pub(super) const MULTIADDR_HEAP: usize = 40;
+
 /// The node's Kademlia store. See the module docs.
 #[derive(Debug)]
 pub struct GeneStore {
@@ -244,6 +266,43 @@ impl GeneStore {
     pub fn record_counts(&self) -> (usize, usize) {
         let held = self.records.values().filter_map(|s| s.holder.as_ref());
         held.fold((0, 0), |(r, a), h| if h.is_registered() { (r + 1, a) } else { (r, a + 1) })
+    }
+
+    /// What the store holds and the bytes it takes (T-252 ①, P2P RFC §9.1's
+    /// "DHT store"): every entry's heap payload (keys, values, the decoded
+    /// announcement, addresses, holder names) plus the size of its structs.
+    /// Allocator slack and the hash tables' spare capacity are not counted.
+    pub fn memory(&self) -> StoreMemory {
+        let holder_bytes = |h: &Option<Holder>| match h {
+            Some(Holder::Registered { iss, sub }) => iss.len() + sub.len(),
+            _ => 0,
+        };
+        // The maps are counted by their slots, used or not: a map keeps the
+        // room it grew to.
+        let mut bytes = map_heap(self.records.capacity(), size_of::<RecordKey>() + size_of::<StoredRecord>())
+            + map_heap(self.providers.capacity(), size_of::<RecordKey>() + size_of::<Vec<StoredProvider>>());
+        for (key, s) in &self.records {
+            let a = &s.valid.announcement;
+            let announcement =
+                a.gene_id.len() + a.name.len() + a.domain.len() + a.fidelity.len() + a.ir_spec.len() + a.version.len();
+            bytes += key.as_ref().len()
+                + s.record.key.as_ref().len()
+                + s.record.value.len()
+                + announcement
+                + s.valid.announcement_bytes.len()
+                + s.valid.canonical.len()
+                + holder_bytes(&s.holder);
+        }
+        let mut providers = 0usize;
+        for (key, entries) in &self.providers {
+            bytes += key.as_ref().len() + entries.capacity() * size_of::<StoredProvider>();
+            for e in entries {
+                providers += 1;
+                let addrs: usize = e.record.addresses.iter().map(|a| a.as_ref().len() + MULTIADDR_HEAP).sum();
+                bytes += e.record.key.as_ref().len() + addrs + holder_bytes(&e.holder);
+            }
+        }
+        StoreMemory { records: self.records.len(), providers, bytes }
     }
 
     fn insert_record(&mut self, key: RecordKey, valid: ValidRecord, holder: Option<Holder>, now_ms: u64, now: Instant) {
@@ -396,8 +455,8 @@ mod tests {
     }
 
     /// A valid record for gene `n`, signed by `keypair`, published at `ts`.
-    fn signed(keypair: &Keypair, n: u32, ts: u64) -> Record {
-        let ann = GeneAnnouncement {
+    fn announcement(n: u32, ts: u64) -> GeneAnnouncement {
+        GeneAnnouncement {
             gene_id: gene(n),
             name: format!("gene-{n}"),
             domain: "test".into(),
@@ -405,7 +464,11 @@ mod tests {
             ir_spec: String::new(),
             version: "1.0.0".into(),
             timestamp_ms: ts,
-        };
+        }
+    }
+
+    fn signed(keypair: &Keypair, n: u32, ts: u64) -> Record {
+        let ann = announcement(n, ts);
         let value = gene_record::sign_record(keypair, &gene_record::encode_announcement_message(&ann)).unwrap();
         Record::new(gene_record::record_key(&gene(n), &keypair.public().to_peer_id()), value)
     }
@@ -416,6 +479,43 @@ mod tests {
 
     fn provider(n: u32, peer: PeerId) -> ProviderRecord {
         ProviderRecord::new(gene_record::provider_key(&gene(n)).unwrap(), peer, Vec::new())
+    }
+
+    #[test]
+    fn memory_counts_what_the_store_holds() {
+        let key = Keypair::generate_ed25519();
+        let mut store = GeneStore::new(PeerId::random());
+        assert_eq!(store.memory(), StoreMemory::default(), "an empty store holds nothing");
+        let rec = signed(&key, 1, NOW_MS - 1000);
+        let (key_len, value_len) = (rec.key.as_ref().len(), rec.value.len());
+        let ann = announcement(1, NOW_MS - 1000);
+        let ann_bytes = gene_record::encode_announcement_message(&ann).len();
+        let ann_strings = ann.gene_id.len() + ann.name.len() + ann.domain.len() + ann.fidelity.len() + ann.version.len();
+        assert_eq!(store.admit_record(rec, NOW_MS, Instant::now(), anonymous), Admission::Stored);
+        let one = store.memory();
+        assert_eq!((one.records, one.providers), (1, 0));
+        // A record with no extra fields is stored as the bytes it was signed
+        // as, so: the key in the map and in the record, the value in the
+        // record and as the canonical copy, the parsed announcement (its
+        // strings and its signed bytes), and the map's slots.
+        let slots = map_heap(store.records.capacity(), size_of::<RecordKey>() + size_of::<StoredRecord>());
+        assert!(slots >= size_of::<RecordKey>() + size_of::<StoredRecord>(), "{slots}");
+        assert_eq!(one.bytes, slots + 2 * key_len + 2 * value_len + ann_strings + ann_bytes, "{one:?}");
+        let peer = PeerId::random();
+        let mut entry = provider(1, peer);
+        entry.addresses = vec!["/ip4/203.0.113.7/tcp/9878".parse().unwrap()];
+        let addr_len = entry.addresses[0].as_ref().len();
+        assert_eq!(store.admit_provider(entry, Instant::now(), anonymous(&peer)), ProviderAdmission::Stored);
+        let two = store.memory();
+        assert_eq!((two.records, two.providers), (1, 1));
+        let provider_slots =
+            map_heap(store.providers.capacity(), size_of::<RecordKey>() + size_of::<Vec<StoredProvider>>())
+                + store.providers.values().map(|v| v.capacity()).sum::<usize>() * size_of::<StoredProvider>();
+        assert_eq!(
+            two.bytes - one.bytes,
+            provider_slots + 34 + 34 + addr_len + MULTIADDR_HEAP,
+            "the provider map's and vector's slots, the key (34 bytes, in the map and the record) and one address"
+        );
     }
 
     #[test]

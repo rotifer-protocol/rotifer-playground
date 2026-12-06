@@ -43,6 +43,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::discover::{self, Discovery, HitSource, SearchHit, SearchOutcome, SearchQuery};
 use super::gene_record;
 use super::gene_store::{self, Admission, GeneStore, Holder, ProviderAdmission, WriteLimiter};
+use super::memory::{self, GossipTraffic, P2pMemory};
 use super::heartbeat::{self, HEARTBEATS_TOPIC, WireNodeHeartbeat};
 use super::outbound::{
     self, ColocationStats, Colocation, DialPurpose, DialedBook, DialedEntry, Keeper, Outbound, Rng,
@@ -164,6 +165,8 @@ enum Command {
     SearchRuns(oneshot::Sender<u64>),
     /// Established connections: (inbound, outbound).
     ConnectionCounts(oneshot::Sender<(u32, u32)>),
+    /// What the routing table, message caches and DHT store hold (T-252 ①).
+    Memory(oneshot::Sender<P2pMemory>),
     /// Peers in this node's GossipSub mesh for `topic`.
     #[cfg(test)]
     MeshPeers { topic: String, resp: oneshot::Sender<Vec<String>> },
@@ -1381,6 +1384,15 @@ impl Node {
         self.block_on_query(rx)
     }
 
+    /// The memory P2P RFC §9.1 budgets: routing table, message caches and
+    /// DHT store, counted or estimated as [`super::memory`] says. Answered by
+    /// the event loop, so it fails once the loop has ended.
+    pub fn memory(&self) -> Result<P2pMemory, NetworkError> {
+        let (tx, rx) = oneshot::channel();
+        self.send_command(Command::Memory(tx))?;
+        self.block_on_query(rx)
+    }
+
     /// Peers in this node's GossipSub mesh for `topic` right now.
     #[cfg(test)]
     pub(crate) fn mesh_peers(&self, topic: &str) -> Result<Vec<String>, NetworkError> {
@@ -2568,6 +2580,8 @@ async fn run_event_loop(
     let mut finished_queries: HashSet<kad::QueryId> = HashSet::new();
     #[cfg(test)]
     let mut search_runs: u64 = 0;
+    // What GossipSub hands the node, for its caches' estimated size (T-252 ①).
+    let mut gossip_traffic = GossipTraffic::new(GOSSIP_DUPLICATE_CACHE, Instant::now());
     // Connection policy timers (A6): top-up, its random walk, and the
     // bootstrap keeper's fallback check plus its backoff wake-up.
     let mut topup_timer = tokio::time::interval(outbound::TOPUP_INTERVAL);
@@ -2896,6 +2910,8 @@ async fn run_event_loop(
                 )) => {
                     use super::messages::{Verdict, topic_validator};
                     use gossipsub::MessageAcceptance;
+                    // GossipSub cached it before handing it over, whatever happens next.
+                    gossip_traffic.record(Instant::now(), message.data.len() + message.topic.as_str().len());
                     let now_ms = wall_clock_ms();
                     let topic = message.topic.to_string();
                     let source = message.source.map(|p| p.to_string());
@@ -3459,6 +3475,9 @@ async fn run_event_loop(
                     let c = info.connection_counters();
                     let _ = resp.send((c.num_established_incoming(), c.num_established_outgoing()));
                 }
+                Some(Command::Memory(resp)) => {
+                    let _ = resp.send(p2p_memory(&mut swarm, &received, &gossip_traffic));
+                }
                 #[cfg(test)]
                 Some(Command::MeshPeers { topic, resp }) => {
                     let hash = gossipsub::IdentTopic::new(topic).hash();
@@ -3608,6 +3627,38 @@ fn dial_tagged(
 /// One top-up round. Returns whether the round was short of candidates and
 /// a random walk should go out now (at most every
 /// [`outbound::SHORTFALL_WALK_EVERY`]; the caller owns the walk queries).
+/// [`Node::memory`]'s answer, from the event loop's state.
+fn p2p_memory(swarm: &mut Swarm<NodeBehaviour>, received: &ReceivedMessages, gossip: &GossipTraffic) -> P2pMemory {
+    let (mut routing_entries, mut routing_bytes) = (0, memory::routing_table_reserve(kad::K_VALUE.get()));
+    for bucket in swarm.behaviour_mut().kademlia.kbuckets() {
+        for entry in bucket.iter() {
+            routing_entries += 1;
+            routing_bytes +=
+                entry.node.value.iter().map(|a| a.as_ref().len() + gene_store::MULTIADDR_HEAP).sum::<usize>();
+        }
+    }
+    let dht = swarm.behaviour_mut().kademlia.store_mut().memory();
+    let (received_messages, received_bytes) = received.lock().map_or((0, 0), |msgs| {
+        let bytes = msgs
+            .iter()
+            .map(|m| size_of::<ReceivedMessage>() + m.topic.len() + m.data.len() + m.source.as_ref().map_or(0, String::len))
+            .sum();
+        (msgs.len(), bytes)
+    });
+    let (gossip_messages, gossip_bytes_estimate) = gossip.estimate(Instant::now());
+    P2pMemory {
+        routing_entries,
+        routing_bytes,
+        dht_records: dht.records,
+        dht_providers: dht.providers,
+        dht_bytes: dht.bytes,
+        received_messages,
+        received_bytes,
+        gossip_messages,
+        gossip_bytes_estimate,
+    }
+}
+
 fn top_up(swarm: &mut Swarm<NodeBehaviour>, outbound: &mut Outbound) -> bool {
     if outbound.topup_paused {
         return false;
@@ -5193,6 +5244,68 @@ mod tests {
 
         let _ = std::fs::remove_file(&a_id);
         let _ = std::fs::remove_file(&b_id);
+    }
+
+    /// T-252 ①: `memory()` counts what a node holds for RFC §9.1's budget.
+    /// B bootstraps from A and receives A's announcement; A keeps a record.
+    #[test]
+    #[cfg_attr(not(feature = "p2p-integration"), ignore = "two-node integration over loopback")]
+    fn memory_counts_routing_table_messages_and_store() {
+        use super::super::memory::{DELIVERY_ENTRY, SEEN_ENTRY};
+        use super::super::messages::{ANNOUNCEMENTS_TOPIC as TOPIC, encode_announcement};
+        let announcement = super::super::GeneAnnouncement {
+            gene_id: format!("v2:{}", "cd".repeat(32)),
+            name: "memory".into(),
+            domain: "test".into(),
+            fidelity: "Wrapped".into(),
+            ir_spec: String::new(),
+            version: "1.0.0".into(),
+            timestamp_ms: wall_clock_ms(),
+        };
+        let payload = encode_announcement(&announcement);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut a = test_node(&dir, "mem-a", cfg(0));
+        a.start().expect("A start");
+        // A fresh node knows no peer, yet its routing table already holds its
+        // 256 buckets' reserved entries (about 1.7 MB); nothing else.
+        let reserve = memory::routing_table_reserve(kad::K_VALUE.get());
+        assert!(reserve >= 1_500_000, "{reserve}");
+        assert_eq!(
+            a.memory().expect("A answers"),
+            P2pMemory { routing_bytes: reserve, ..P2pMemory::default() },
+            "a fresh node holds only the routing table's reserve"
+        );
+        let mut cfg_b = cfg(0);
+        cfg_b.bootstrap_peers = a.listen_addrs();
+        let mut b = test_node(&dir, "mem-b", cfg_b);
+        b.start().expect("B start");
+        a.subscribe(TOPIC).expect("A subscribe");
+        b.subscribe(TOPIC).expect("B subscribe");
+        assert!(
+            wait_until(20, || {
+                let _ = a.publish(TOPIC, &payload);
+                b.received_messages().iter().any(|m| m.topic == TOPIC && m.data == payload)
+            }),
+            "B receives A's announcement"
+        );
+        a.store_own_record(&announcement).expect("A keeps a record");
+
+        let mb = b.memory().expect("B answers");
+        assert!(mb.routing_entries >= 1, "A is in B's routing table: {mb:?}");
+        // Each entry adds its addresses' bytes to the reserve.
+        assert!(mb.routing_bytes > reserve + mb.routing_entries * gene_store::MULTIADDR_HEAP, "{mb:?}");
+        let received = b.received_messages();
+        assert_eq!(mb.received_messages, received.len(), "{mb:?}");
+        let payloads: usize = received.iter().map(|m| m.topic.len() + m.data.len()).sum();
+        assert!(mb.received_bytes >= payloads + received.len() * size_of::<ReceivedMessage>(), "{mb:?}");
+        assert!(mb.gossip_messages >= 1, "GossipSub handed B the announcement: {mb:?}");
+        assert!(mb.gossip_bytes_estimate >= mb.gossip_messages * SEEN_ENTRY, "{mb:?}");
+        assert!(mb.gossip_bytes_estimate >= SEEN_ENTRY + DELIVERY_ENTRY, "{mb:?}");
+
+        let ma = a.memory().expect("A answers");
+        assert_eq!(ma.dht_records, 1, "{ma:?}");
+        assert!(ma.dht_bytes > payload.len(), "{ma:?}");
+        assert_eq!(ma.total_bytes(), ma.routing_bytes + ma.dht_bytes + ma.received_bytes + ma.gossip_bytes_estimate);
     }
 
     // -----------------------------------------------------------------

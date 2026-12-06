@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 // unreferenced submodule's napi registration ctor, so the class must live here.
 use rotifer_core::p2p::messages::{encode_announcement, local_announcement, ANNOUNCEMENTS_TOPIC};
 use rotifer_core::p2p::discover::{SearchOutcome, SearchQuery};
+use rotifer_core::p2p::memory::P2pMemory;
 use rotifer_core::p2p::node::{AnnounceReport, Node as CoreNode, NodeHandle, PendingIdentity, Reachability, RepublishReport};
 use rotifer_core::p2p::relay_server::{RelayServerLimits, RelayServerStats};
 use rotifer_core::p2p::por::{AttestationStatus, TrustAnchor};
@@ -621,6 +622,7 @@ fn network_stats(node: &CoreNode) -> NetworkStats {
             rate_limited: n(dht.rate_limited),
             invalid_results: n(dht.invalid_results),
         },
+        memory: node.memory().ok().map(NetworkMemory::from),
     }
 }
 
@@ -685,6 +687,64 @@ pub struct NetworkStats {
     pub relay: NetworkRelayStats,
     pub gossip: NetworkGossipStats,
     pub dht: NetworkDhtStats,
+    /// What P2P RFC §9.1's 50 MB memory budget covers (T-252 ①); `null` once
+    /// the event loop has ended.
+    pub memory: Option<NetworkMemory>,
+}
+
+/// [`rotifer_core::p2p::memory::P2pMemory`] for JS. Bytes saturate at `u32::MAX`.
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkMemory {
+    pub routing_table: NetworkMemoryRouting,
+    pub dht_store: NetworkMemoryDht,
+    pub message_cache: NetworkMemoryMessages,
+    /// The three parts together, the estimated GossipSub part included.
+    pub total_bytes: u32,
+}
+
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkMemoryRouting {
+    pub entries: u32,
+    pub bytes: u32,
+}
+
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkMemoryDht {
+    pub records: u32,
+    pub providers: u32,
+    pub bytes: u32,
+}
+
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkMemoryMessages {
+    /// The announcements the node keeps for the API: counted.
+    pub received_messages: u32,
+    pub received_bytes: u32,
+    /// GossipSub's own caches, which libp2p does not expose: estimated from
+    /// recent traffic (rotifer-core `p2p::memory`).
+    pub gossip_messages_estimate: u32,
+    pub gossip_bytes_estimate: u32,
+}
+
+impl From<P2pMemory> for NetworkMemory {
+    fn from(m: P2pMemory) -> Self {
+        let n = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
+        Self {
+            routing_table: NetworkMemoryRouting { entries: n(m.routing_entries), bytes: n(m.routing_bytes) },
+            dht_store: NetworkMemoryDht { records: n(m.dht_records), providers: n(m.dht_providers), bytes: n(m.dht_bytes) },
+            message_cache: NetworkMemoryMessages {
+                received_messages: n(m.received_messages),
+                received_bytes: n(m.received_bytes),
+                gossip_messages_estimate: n(m.gossip_messages),
+                gossip_bytes_estimate: n(m.gossip_bytes_estimate),
+            },
+            total_bytes: n(m.total_bytes()),
+        }
+    }
 }
 
 #[napi(object)]

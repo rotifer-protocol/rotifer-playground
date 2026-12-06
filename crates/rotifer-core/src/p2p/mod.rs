@@ -18,6 +18,7 @@ pub mod discover;
 pub mod gene_record;
 pub mod gene_store;
 pub mod heartbeat;
+pub mod memory;
 pub mod messages;
 pub mod node;
 pub mod outbound;

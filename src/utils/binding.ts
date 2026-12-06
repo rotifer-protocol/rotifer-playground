@@ -258,6 +258,22 @@ export interface P2pNetworkStats {
   relay: Record<string, number | boolean> & { advertising: boolean };
   gossip: { invalid: number; rateLimited: number; unregisteredTopic: number };
   dht: Record<string, number>;
+  /**
+   * What P2P RFC §9.1's 50 MB budget covers (T-252 ①); null once the event
+   * loop has ended, absent in addons before it. The GossipSub part is an
+   * estimate from recent traffic; the rest is counted.
+   */
+  memory?: {
+    routingTable: { entries: number; bytes: number };
+    dhtStore: { records: number; providers: number; bytes: number };
+    messageCache: {
+      receivedMessages: number;
+      receivedBytes: number;
+      gossipMessagesEstimate: number;
+      gossipBytesEstimate: number;
+    };
+    totalBytes: number;
+  } | null;
 }
 
 export interface P2pNodeHandle {

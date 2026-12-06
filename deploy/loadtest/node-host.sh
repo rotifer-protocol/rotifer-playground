@@ -29,7 +29,8 @@ Commands (every flag shown is required unless marked optional):
 
   collect --root DIR --machine NAME --out DIR
       One sample of every node: /received, `status --json`, memory and CPU
-      time of its process, and this machine's network byte counters.
+      time of its process (RSS, and on Linux RssAnon and PSS), the P2P
+      memory the node reports, and this machine's network byte counters.
       Appends to OUT/received.jsonl, OUT/status.jsonl, OUT/host.jsonl.
 
   announce --root DIR --machine NAME --node I --gene NAME --out DIR
@@ -209,6 +210,16 @@ cmd_start() {
 }
 
 # The started nodes, one "node<TAB>home<TAB>peerId" per line.
+# proc_mem_kb <pid>: "RSSANON PSS" in kB from /proc (Linux), each "null"
+# where it cannot be read (macOS, a process that has gone, an old kernel
+# without smaps_rollup). PROC_ROOT is for tests.
+proc_mem_kb() {
+	local proc="${PROC_ROOT:-/proc}/$1" anon pss
+	anon="$(awk '$1 == "RssAnon:" { print $2; exit }' "$proc/status" 2>/dev/null || true)"
+	pss="$(awk '$1 == "Pss:" { print $2; exit }' "$proc/smaps_rollup" 2>/dev/null || true)"
+	printf '%s %s\n' "${anon:-null}" "${pss:-null}"
+}
+
 started_nodes() {
 	local tsv="$FLAG_root/nodes.tsv"
 	[[ -f "$tsv" ]] || die "no $tsv: start nodes under --root $FLAG_root first"
@@ -221,7 +232,7 @@ cmd_collect() {
 	need_tools
 	[[ -f "$FLAG_root/nodes.tsv" ]] || die "no $FLAG_root/nodes.tsv: start nodes under --root $FLAG_root first"
 	mkdir -p "$FLAG_out"
-	local node home peer t body pid ps_line rss cpu
+	local node home peer t body pid ps_line rss cpu anon pss
 	while IFS=$'\t' read -r node home peer; do
 		t="$(now_ms)"
 		if body="$(daemon_call "$home" GET /received 2>/dev/null)" && jq -e '.announcements' >/dev/null 2>&1 <<<"$body"; then
@@ -235,6 +246,9 @@ cmd_collect() {
 		pid="$(jq -r '.pid // empty' "$home/.rotifer/daemon.json" 2>/dev/null || true)"
 		rss=null
 		cpu=null
+		anon=null
+		pss=null
+		[[ -n "$pid" ]] && read -r anon pss < <(proc_mem_kb "$pid")
 		if [[ -n "$pid" ]] && ps_line="$(ps -o rss=,times= -p "$pid" 2>/dev/null)"; then
 			read -r rss cpu <<<"$ps_line"
 			# ps counts whole seconds; on Linux /proc counts clock ticks
@@ -245,8 +259,10 @@ cmd_collect() {
 		fi
 		if body="$(daemon_call "$home" GET /status 2>/dev/null)" && jq -e '.peerId' >/dev/null 2>&1 <<<"$body"; then
 			jq -c --arg m "$FLAG_machine" --argjson n "$node" --argjson t "$t" --argjson rss "${rss:-null}" --argjson cpu "${cpu:-null}" \
-				'{machine: $m, node: $n, t: $t, ok: true, rssKb: $rss, cpuSeconds: $cpu,
-				  connections: .connections, limits: .limits, denials: .denials, gossip: .gossip, dht: .dht}' <<<"$body" \
+				--argjson anon "$anon" --argjson pss "$pss" \
+				'{machine: $m, node: $n, t: $t, ok: true, rssKb: $rss, rssAnonKb: $anon, pssKb: $pss, cpuSeconds: $cpu,
+				  connections: .connections, limits: .limits, denials: .denials, gossip: .gossip, dht: .dht,
+				  p2pMemory: .memory}' <<<"$body" \
 				>>"$FLAG_out/status.jsonl"
 		else
 			jq -nc --arg m "$FLAG_machine" --argjson n "$node" --argjson t "$t" \

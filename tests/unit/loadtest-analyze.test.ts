@@ -12,6 +12,7 @@ import { analyze, cpuSeconds, markdown, percentile, slope, type Records } from "
 const ANALYZE = join(__dirname, "..", "..", "deploy", "loadtest", "analyze.mts");
 const G1 = `v2:${"1".repeat(64)}`;
 const G2 = `v2:${"2".repeat(64)}`;
+const MB = 1024 * 1024;
 
 /**
  * Machines m1 (clock right) and m2 (clock 1 s ahead). Nodes m1#1 (P1),
@@ -41,14 +42,25 @@ function records(): Records {
       { machine: "m2", node: 1, peerId: "P3", gene: "g2", geneId: G2, publishedAtMs: 20_000 },
     ],
     status: [
-      // m1#1: 20 MB → 25 MB over one hour (slope 5 MB/h); CPU 3 s in 3600 s (0.083 %).
-      { machine: "m1", node: 1, t: 0, ok: true, rssKb: 20_480, cpuSeconds: "00:00:01", connections: { inbound: 3, outbound: 4 } },
-      { machine: "m1", node: 1, t: 3_600_000, ok: true, rssKb: 25_600, cpuSeconds: "00:00:04", connections: { inbound: 3, outbound: 4 } },
-      // m1#2: CPU 36 s in 3600 s (1 %).
-      { machine: "m1", node: 2, t: 0, ok: true, rssKb: 10_240, cpuSeconds: 10, connections: { inbound: 1, outbound: 1 } },
+      // m1#1: RSS 20 MB → 25 MB over one hour (slope 5 MB/h); P2P memory 2 MB
+      // → 3 MB (slope 1 MB/h), 0.5 MB of the 3 estimated; RssAnon 15 MB and
+      // PSS 18 MB at the end; CPU 3 s in 3600 s (0.083 %).
+      {
+        machine: "m1", node: 1, t: 0, ok: true, rssKb: 20_480, cpuSeconds: "00:00:01", connections: { inbound: 3, outbound: 4 },
+        p2pMemory: { totalBytes: 2 * MB, messageCache: { gossipBytesEstimate: MB } },
+      },
+      {
+        machine: "m1", node: 1, t: 3_600_000, ok: true, rssKb: 25_600, rssAnonKb: 15_360, pssKb: 18_432, cpuSeconds: "00:00:04",
+        connections: { inbound: 3, outbound: 4 }, p2pMemory: { totalBytes: 3 * MB, messageCache: { gossipBytesEstimate: MB / 2 } },
+      },
+      // m1#2: CPU 36 s in 3600 s (1 %); an older node, no P2P memory.
+      { machine: "m1", node: 2, t: 0, ok: true, rssKb: 10_240, cpuSeconds: 10, connections: { inbound: 1, outbound: 1 }, p2pMemory: null },
       { machine: "m1", node: 2, t: 3_600_000, ok: true, rssKb: 10_240, cpuSeconds: 46, connections: { inbound: 1, outbound: 1 } },
-      // m2#1: 110 connections, then down at its last sample.
-      { machine: "m2", node: 1, t: 0, ok: true, rssKb: 30_720, cpuSeconds: 0, connections: { inbound: 60, outbound: 50 } },
+      // m2#1: 110 connections, then down at its last sample; RSS 30 MB, P2P 1 MB.
+      {
+        machine: "m2", node: 1, t: 0, ok: true, rssKb: 30_720, cpuSeconds: 0, connections: { inbound: 60, outbound: 50 },
+        p2pMemory: { totalBytes: MB, messageCache: { gossipBytesEstimate: 0 } },
+      },
       { machine: "m2", node: 1, t: 3_600_000, ok: false },
     ],
     // m1: 200 KB in 10 s over 2 nodes = 10 KB/s per node.
@@ -116,7 +128,14 @@ describe("loadtest analyze", () => {
       pass: false,
       bufferFullSamples: 0,
     });
-    expect(rep.memory).toMatchObject({ maxMB: 30, maxSlopeMBPerHour: 5, pass: true });
+    expect(rep.memory).toEqual({
+      p2pMaxMB: 3,
+      p2pEstimatedMB: 0.5,
+      p2pMaxSlopeMBPerHour: 1,
+      budgetMB: 50,
+      pass: true,
+      process: { rssMaxMB: 30, rssMaxSlopeMBPerHour: 5, rssAnonMaxMB: 15, pssMaxMB: 18 },
+    });
     // CPU over each node's run: 0.083 % and 1 % (m2#1 has one ok sample): median rank 1 = 0.08.
     expect(rep.cpu).toMatchObject({ medianPercent: 0.08, maxPercent: 1, pass: true });
     expect(rep.bandwidth).toMatchObject({ medianKBps: 10, maxKBps: 10, pass: false });
@@ -138,6 +157,43 @@ describe("loadtest analyze", () => {
     const r2 = records();
     r2.search.push({ machine: "m1", node: 2, geneId: G1, latencyMs: 2_500, found: false });
     expect(analyze(r2).search).toMatchObject({ count: 4, found: 2, successRate: 0.5, sameNode: { count: 0, found: 0 } });
+  });
+
+  it("judges RFC §9.1's 50 MB on the P2P memory, and only reports the process (T-252 ①)", () => {
+    const status = (rssKb: number, p2pBytes?: number) =>
+      [0, 60_000].map((t) => ({
+        machine: "m1", node: 1, t, ok: true, rssKb, cpuSeconds: 0, connections: { inbound: 1, outbound: 1 },
+        ...(p2pBytes === undefined ? {} : { p2pMemory: { totalBytes: p2pBytes, messageCache: { gossipBytesEstimate: MB } } }),
+      }));
+    const r = records();
+    // A process of 80 MB holding 3 MB of P2P state is within the budget.
+    r.status = status(81_920, 3 * MB);
+    expect(analyze(r).memory).toMatchObject({ p2pMaxMB: 3, pass: true, process: { rssMaxMB: 80 } });
+    // 60 MB of P2P state is over it, whatever the process.
+    r.status = status(10_240, 60 * MB);
+    expect(analyze(r).memory).toMatchObject({ p2pMaxMB: 60, pass: false, process: { rssMaxMB: 10 } });
+    // Nodes that report no P2P memory give no verdict, and the RSS is still shown.
+    r.status = status(81_920);
+    const rep = analyze(r);
+    expect(rep.memory).toMatchObject({ p2pMaxMB: null, p2pEstimatedMB: null, pass: null, process: { rssMaxMB: 80, rssAnonMaxMB: null } });
+    const md = markdown(rep);
+    expect(md).toContain("| P2P memory per node, max (routing table + message caches + DHT store) | – MB (slope – MB/h) | < 50 MB | no data |");
+    expect(md).toContain("| Process memory per node, max: RSS / RssAnon / PSS | 80 / unavailable / unavailable MB (RSS slope 0 MB/h) | not budgeted | report only |");
+  });
+
+  it("puts the estimated GossipSub part on its own row", () => {
+    const md = markdown(analyze(records()));
+    expect(md).toContain("| P2P memory per node, max (routing table + message caches + DHT store) | 3 MB (slope 1 MB/h) | < 50 MB | within |");
+    expect(md).toContain("| — of which estimated (GossipSub's caches) | 0.5 MB | | |");
+    expect(md).toContain("| Process memory per node, max: RSS / RssAnon / PSS | 30 / 15 / 18 MB (RSS slope 5 MB/h) | not budgeted | report only |");
+  });
+
+  it("says the P2P memory is narrower than the memory breakdown's P2P part (T-252 ① rework)", () => {
+    const md = markdown(analyze(records()));
+    expect(md).toContain("the routing table (its reserved buckets, about 1.7 MB, plus addresses)");
+    expect(md).toContain(
+      'It is narrower than the memory breakdown\'s "P2P part" (5–9 MB): connection buffers, the tokio runtime, allocator free space and the V8 heap are not in it, only in process memory.',
+    );
   });
 
   it("takes CPU over each node's whole run, since ps counts whole seconds", () => {

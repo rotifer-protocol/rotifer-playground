@@ -45,7 +45,9 @@ Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
       commit SHA, as the official nodes run it, listening on --bootstrap-port;
       then each lets this run's workers past its per-IP connection limits
       on that port (a rule before them), so the run measures the network,
-      not those limits.
+      not those limits. Fails if another firewall on a bootstrap machine
+      (ufw, say) drops that port, naming the table and rule; start checks
+      the same before any node starts. Nothing is changed on the machine.
 
   start   --run-dir DIR --nodes-per-machine N --first-port P --batch-size K --batch-pause S
           [--connect-seconds T]
@@ -328,6 +330,7 @@ grep -qx \"ROTIFER_P2P_PORT=$BOOTSTRAP_PORT\" /etc/rotifer/p2p.env
 		on "$name" "$ip" "$script" || die "install failed on $name"
 	done < <(machines)
 	allow_workers
+	firewall_check install
 	printf 'install: done on every machine\n'
 }
 
@@ -365,6 +368,69 @@ worker_ips() {
 		WORKER_COUNT=$((WORKER_COUNT + 1))
 	done < <(machines worker)
 	((WORKER_COUNT)) || die "the run has no worker machine to let past the bootstrap machines' per-IP limits"
+}
+
+# firewall_check WHO: every cloud bootstrap machine's nftables ruleset, read
+# here: another table on the input hook that drops or rejects IPv4 packets
+# to the bootstrap port stops the run, naming the table, chain and rule. A
+# packet must pass every table hooked there: rotifer's accept cannot
+# override another table's drop (b3-0g, 12-06: the workers' allow rule
+# counted 575 SYNs, and none got an answer). Reported only; nothing on the
+# machine is changed.
+firewall_check() {
+	local who="$1" name id ip role ruleset found bad=""
+	while IFS=$'\t' read -r name id ip role _; do
+		ruleset="$(on "$name" "$ip" "# loadtest firewall check
+nft list ruleset")" || die "$who: could not read the nftables ruleset on $name"
+		grep -q '^table inet rotifer ' <<<"$ruleset" ||
+			die "$who: $name has no 'table inet rotifer': deploy/p2p-server's firewall is not loaded"
+		found="$(foreign_input_drops "$BOOTSTRAP_PORT" <<<"$ruleset")"
+		[[ -z "$found" ]] || bad+="
+  $name:
+$found"
+	done < <(machines bootstrap)
+	[[ -z "$bad" ]] && return 0
+	die "$who: another firewall on a bootstrap machine drops TCP port $BOOTSTRAP_PORT before any node can connect.
+  A packet must pass every table on the input hook, so the accept in table inet rotifer does not help:$bad
+  Nothing was changed. Typical source: ufw, enabled in the provider's image ('ufw status verbose',
+  'nft list ruleset' on the machine). Let the port through there, or ask; the machines are still billed: run down."
+}
+
+# foreign_input_drops PORT < `nft list ruleset`: for each ip or inet table
+# other than inet rotifer with a base chain on the input hook that has
+# policy drop, or a drop or reject rule not limited to other ports, and no
+# accept rule anywhere in the table naming PORT, lines naming the table,
+# the chain and what drops. ip6 tables are left out: the port is IPv4 only.
+# A rule that accepts PORT only for some sources still counts as letting
+# it through.
+foreign_input_drops() {
+	awk -v port="$1" '
+	function covers(s,   t, n, i, a) {
+		if (!match(s, /dport[ \t]+/)) return 0
+		s = substr(s, RSTART + RLENGTH)
+		if (s ~ /^\{/) { sub(/^\{/, "", s); sub(/\}.*$/, "", s) } else sub(/[ \t].*$/, "", s)
+		n = split(s, t, /[ ,]+/)
+		for (i = 1; i <= n; i++) {
+			if (t[i] == port) return 1
+			if (t[i] ~ /^[0-9]+-[0-9]+$/) { split(t[i], a, "-"); if (a[1] + 0 <= port + 0 && port + 0 <= a[2] + 0) return 1 }
+		}
+		return 0
+	}
+	function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+	/^table / { key = $2 " " $3; skip = !($2 == "ip" || $2 == "inet") || key == "inet rotifer"; chain = ""; next }
+	skip { next }
+	/^[ \t]*chain [^ ]+ \{/ { chain = $2; next }
+	/type filter hook input/ {
+		base[key, chain] = 1
+		if (/policy drop/) bad[key] = bad[key] "\n    table " key ", chain " chain ": policy drop"
+		next
+	}
+	/dport/ && /(^|[ \t])accept([ \t]|$)/ && covers($0) { ok[key] = 1 }
+	((key, chain) in base) && /(^|[ \t])(drop|reject)([ \t]|$)/ && !/ct state invalid/ {
+		if (!/dport/ || covers($0)) bad[key] = bad[key] "\n    table " key ", chain " chain ": " trim($0)
+	}
+	END { for (k in bad) if (!(k in ok)) print substr(bad[k], 2) "\n      (no rule in table " k " accepts tcp dport " port ")" }
+	'
 }
 
 # allow_workers_script "IP, IP, ...": run as root on a bootstrap machine.
@@ -421,6 +487,7 @@ cmd_start() {
 		local last=$((FLAG_first_port + FLAG_nodes_per_machine - 1))
 		((FLAG_first_port >= PORT_FROM && last <= PORT_TO)) ||
 			die "the nodes would listen on $FLAG_first_port..$last, outside the firewall's $PORT_FROM..$PORT_TO: no node could reach them. Pick --first-port so that all $FLAG_nodes_per_machine fit"
+		firewall_check start
 	fi
 	local name id ip role idx=0 port host
 	host=0.0.0.0
@@ -552,7 +619,32 @@ diag_all() {
 		else
 			host_cmd "$name" "$ip" diag ${boot[@]+"${boot[@]}"} || log "diag failed on $name"
 		fi
+		on "$name" "$ip" "$(firewall_diag_script)" || log "firewall diag failed on $name"
 	done < <(machines)
+}
+
+# firewall_diag_script: diag/firewall.txt, what can drop a packet before
+# the kernel answers it: every nftables table, ufw, the iptables views,
+# half-open connections and the listen-queue drop counters (b3-0g).
+firewall_diag_script() {
+	# shellcheck disable=SC2016 # expanded on the machine
+	printf 'd="$MACHINE_HOME/%s/diag"; mkdir -p "$d"\n' "$REMOTE_OUT"
+	cat <<'EOF'
+have() { command -v "$1" >/dev/null 2>&1; }
+run() { if have "$1"; then "$@" 2>&1; else echo "($1: not present on this machine)"; fi; }
+{
+echo "# firewall diag, $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+echo; echo "## nft list ruleset"; run nft list ruleset
+echo; echo "## ufw status verbose"; run ufw status verbose
+echo; echo "## iptables-save"; run iptables-save
+echo; echo "## ip6tables-save"; run ip6tables-save
+echo; echo "## TCP sockets in SYN-RECV (half-open, answered SYNs)"
+if have ss; then ss -Htan state syn-recv 2>&1 | wc -l; else echo "(ss: not present on this machine)"; fi
+echo; echo "## listen-queue drops (nstat -az)"
+if have nstat; then nstat -az 2>&1 | awk '$1 ~ /^TcpExt(ListenDrops|ListenOverflows|TCPReqQFullDrop|SyncookiesSent)$/ { print $1, $2 }'
+else echo "(nstat: not present on this machine)"; fi
+} >"$d/firewall.txt" 2>&1
+EOF
 }
 
 bootstrap_diag_script() {

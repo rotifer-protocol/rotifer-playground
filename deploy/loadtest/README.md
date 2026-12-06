@@ -130,6 +130,20 @@ Anything that reloads the firewall (`rotifer-quota load`: a restart, a
 reboot, a new billing period) removes the rule; run `install` again.
 `fetch` shows it, with its counter, in `bootstrap.txt`.
 
+**No other firewall may drop the bootstrap port.** A packet must pass every
+nftables table on the input hook; an accept in `table inet rotifer` does not
+help against another table's drop. On b3-0g (12-06) the allow rule counted
+575 SYNs and none got an answer. So `install` (at its end) and `start`
+(before any node starts) read each bootstrap machine's `nft list ruleset`
+and stop when another IPv4 table hooked on input drops by policy, or has a
+drop or reject rule for the port, and no rule in that table accepts the
+port. The message names the machine, the table, the chain and the rule. A
+typical source is ufw enabled in the provider's image, which iptables-nft
+shows as `table ip filter`, chain `INPUT`, `policy drop`. This is
+reported, never changed: let the port through on the machine (or ask), or
+run `down`. A table counts as letting the port through when it has any
+accept rule naming it, even one limited to some addresses.
+
 **Stopping the bill.** `down` deletes every machine the provider lists under
 the run's label or tag, deletes the firewall, then counts what is still
 billed and exits 1 unless that is 0. `count` prints that number at any time.
@@ -182,6 +196,7 @@ every machine, the cloud bootstrap machines included:
 |---|---|
 | every one running `node-host.sh` | `machine.txt` (TCP probe of each bootstrap address, the TCP states towards it, the listening sockets), and per node `node-N.daemon.log` (last 2 MB), `node-N.start.log`, `node-N.status.json` (peer ID, connections, limits, denials, roles, announced addresses, NAT; no token) |
 | cloud bootstrap (`deploy/p2p-server`) | `bootstrap.txt`: `rotifer-node-status`, the three services, the workers' allow rule and its counter, listening sockets, TCP states on the bootstrap port, the nftables counters (`p2p_*_drops` are the per-IP limits) and rules, the last 300 lines of the node's journal |
+| every one | `firewall.txt`: `nft list ruleset`, `ufw status verbose`, `iptables-save`, `ip6tables-save` (each "not present" when the command is missing), the count of TCP sockets in SYN-RECV, and from `nstat -az` `TcpExtListenDrops`, `TcpExtListenOverflows`, `TcpExtTCPReqQFullDrop`, `TcpExtSyncookiesSent` |
 
 The node-side checks are `node-host.sh connected`, `probe` and `diag`.
 

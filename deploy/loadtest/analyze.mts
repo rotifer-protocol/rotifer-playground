@@ -19,6 +19,12 @@
  * max. So are same-machine reading pairs that went backwards (a publish
  * answered before it was sent, a negative search time, a clock sample whose
  * "after" is before its "before"). Any of them makes clockCheck.trusted false.
+ *
+ * Search: a search run on the node that published the gene is counted apart
+ * (search.sameNode) and left out of the success rate and P50. A node does not
+ * count itself as a provider (crates/rotifer-core/src/p2p/discover.rs), so
+ * such a search finds nothing by design; loadtest.sh no longer picks it, but
+ * runs before that fix (b3-0i: 12 of 120) did.
  */
 import { mkdirSync, readFileSync, readdirSync, existsSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -156,7 +162,17 @@ export interface Report {
   cpu: { medianPercent: number | null; maxPercent: number | null; budgetPercent: number; pass: boolean | null };
   bandwidth: { medianKBps: number | null; maxKBps: number | null; budgetKBps: number; pass: boolean | null };
   connections: { max: number | null; budget: number; pass: boolean | null };
-  search: { count: number; found: number; successRate: number | null; p50Ms: number | null; budgetP50Ms: number; pass: boolean | null };
+  search: {
+    /** Searches from a node other than the publisher: what the rate and P50 are over. */
+    count: number;
+    found: number;
+    successRate: number | null;
+    p50Ms: number | null;
+    budgetP50Ms: number;
+    pass: boolean | null;
+    /** Searches run on the publishing node itself, left out of the numbers above. */
+    sameNode: { count: number; found: number };
+  };
   crashes: { nodesDown: string[]; failedSamples: number };
   clocks: Record<string, number>;
   clockCheck: {
@@ -278,7 +294,11 @@ export function analyze(r: Records, note: string | null = null): Report {
     r.clocks.filter((c) => typeof c.localBeforeMs === "number" && typeof c.localAfterMs === "number" && c.localAfterMs < c.localBeforeMs)
       .length;
 
-  const found = r.search.filter((s) => s.found);
+  const publisher = new Map(r.published.map((p) => [p.geneId, `${p.machine}\t${p.node}`]));
+  const isSameNode = (s: Search) => publisher.get(s.geneId) === `${s.machine}\t${s.node}`;
+  const sameNode = r.search.filter(isSameNode);
+  const searches = r.search.filter((s) => !isSameNode(s));
+  const found = searches.filter((s) => s.found);
   const searchP50 = median(found.map((s) => s.latencyMs).filter((ms) => ms >= 0));
   const cpuMedian = median(cpuPercents);
   const bwMedian = median(kbps);
@@ -320,12 +340,13 @@ export function analyze(r: Records, note: string | null = null): Report {
     },
     connections: { max: maxConn, budget: BUDGETS.connections, pass: maxConn === null ? null : maxConn <= BUDGETS.connections },
     search: {
-      count: r.search.length,
+      count: searches.length,
       found: found.length,
-      successRate: r.search.length ? round(found.length / r.search.length, 4) : null,
+      successRate: searches.length ? round(found.length / searches.length, 4) : null,
       p50Ms: searchP50,
       budgetP50Ms: BUDGETS.searchP50Ms,
       pass: searchP50 === null ? null : searchP50 < BUDGETS.searchP50Ms,
+      sameNode: { count: sameNode.length, found: sameNode.filter((s) => s.found).length },
     },
     crashes: { nodesDown: nodesDown.sort(), failedSamples },
     clocks: offsets,
@@ -384,6 +405,7 @@ export function markdown(rep: Report): string {
     `| Connections per node, max | ${rep.connections.max ?? "–"} | ≤ ${rep.connections.budget} | ${verdict(rep.connections.pass)} |`,
     `| Search latency, P50 (found ${rep.search.found} of ${rep.search.count}) | ${rep.search.p50Ms ?? "–"} ms | < ${rep.search.budgetP50Ms} ms | ${verdict(rep.search.pass)} |`,
     "",
+    `Searches run on the publishing node itself, left out of the search row (a node does not count itself as a provider): ${rep.search.sameNode.count} (found ${rep.search.sameNode.found}).`,
     `Nodes down at their last sample: ${rep.crashes.nodesDown.length ? rep.crashes.nodesDown.join(", ") : "none"}; failed samples: ${rep.crashes.failedSamples}.`,
     `Samples with a full /received buffer (${RECEIVED_BUFFER}; arrivals may have been lost between samples): ${b.bufferFullSamples}.`,
     `Clock check: ${c.arrivalsBeforePublication} arrival(s) earlier than their publication${

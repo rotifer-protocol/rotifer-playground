@@ -108,6 +108,20 @@ die() {
 	exit 1
 }
 
+# pick_search_node PUB_NODE NODES same|other R: the node (1..NODES) a search
+# runs on, from the random number R. On the publisher's machine ("same") it is
+# any node but PUB_NODE; on another machine any node. Fails when the publisher
+# is the only node on its machine.
+pick_search_node() {
+	local pub="$1" nodes="$2" where="$3" r="$4"
+	if [[ "$where" == same ]]; then
+		((nodes > 1)) || return 1
+		printf '%s\n' $(((pub + r % (nodes - 1)) % nodes + 1))
+	else
+		printf '%s\n' $((r % nodes + 1))
+	fi
+}
+
 now_ms() {
 	# Wall clock in ms, read in this shell: bash 5's EPOCHREALTIME, else node.
 	# Not `date +%s%3N`: uutils coreutils' date (0.10.0 on the CI runners)
@@ -794,7 +808,7 @@ cmd_run() {
 	require_int interval-seconds 1 86400
 	require_int collect-seconds 1 3600
 	require_int settle-seconds 0 86400
-	local workers=() nodes k=0 next_pub next_col end_ms now w name ip gene id out other
+	local workers=() nodes k=0 next_pub next_col end_ms now w name ip gene id out other pub_node search_node where
 	local worker_line
 	while IFS= read -r worker_line; do workers+=("$worker_line"); done < <(machines worker)
 	((${#workers[@]})) || die "no worker machines"
@@ -814,13 +828,23 @@ cmd_run() {
 			w="${workers[$((RANDOM % ${#workers[@]}))]}"
 			IFS=$'\t' read -r name _ ip _ <<<"$w"
 			gene="lt-$RUN_ID-$k"
-			host_cmd "$name" "$ip" announce --node "$((RANDOM % nodes + 1))" --gene "$gene" || log "announce $gene failed on $name"
-			# Look it up from another machine (or another node, with one worker).
+			pub_node=$((RANDOM % nodes + 1))
+			host_cmd "$name" "$ip" announce --node "$pub_node" --gene "$gene" || log "announce $gene failed on $name"
+			# Look it up from a random machine, but never from the publishing
+			# node itself: a node does not count itself as a provider
+			# (crates/rotifer-core/src/p2p/discover.rs), so that search cannot
+			# find an announcement only its publisher holds yet.
 			other="${workers[$(((RANDOM % ${#workers[@]})))]}"
 			IFS=$'\t' read -r o_name _ o_ip _ <<<"$other"
 			id="$(on "$name" "$ip" "jq -r --arg g '$gene' 'select(.gene == \$g) | .geneId' \"\$MACHINE_HOME/$REMOTE_OUT/published.jsonl\" | tail -n 1" || true)"
 			if [[ "$id" =~ ^v2:[0-9a-f]{64}$ ]]; then
-				host_cmd "$o_name" "$o_ip" search --node "$((RANDOM % nodes + 1))" --gene-id "$id" || log "search $gene failed on $o_name"
+				where=other
+				if [[ "$o_name" == "$name" ]]; then where=same; fi
+				if search_node="$(pick_search_node "$pub_node" "$nodes" "$where" "$RANDOM")"; then
+					host_cmd "$o_name" "$o_ip" search --node "$search_node" --gene-id "$id" || log "search $gene failed on $o_name"
+				else
+					log "search $gene skipped: the publisher is the only node on its machine"
+				fi
 			fi
 			next_pub=$((next_pub + FLAG_interval_seconds * 1000))
 			if ((k == FLAG_announcements)); then end_ms=$(($(now_ms) + FLAG_settle_seconds * 1000)); fi

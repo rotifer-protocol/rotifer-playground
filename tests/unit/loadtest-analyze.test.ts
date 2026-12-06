@@ -125,6 +125,21 @@ describe("loadtest analyze", () => {
     expect(rep.crashes).toEqual({ nodesDown: ["m2#1"], failedSamples: 1 });
   });
 
+  it("counts a search run on the publishing node apart, out of the success rate and P50 (b3-0i)", () => {
+    // m1#1 published G1 and searches for it itself: a node does not count
+    // itself as a provider, so it finds nothing. The other three searches
+    // stay as in "computes every §4 number": 2 found of 3, P50 500.
+    const r = records();
+    r.search.push({ machine: "m1", node: 1, geneId: G1, latencyMs: 2_500, found: false });
+    const rep = analyze(r);
+    expect(rep.search).toMatchObject({ count: 3, found: 2, successRate: 0.6667, p50Ms: 500, sameNode: { count: 1, found: 0 } });
+    expect(markdown(rep)).toContain("Searches run on the publishing node itself, left out of the search row (a node does not count itself as a provider): 1 (found 0).");
+    // The same search on another node of the same machine is an ordinary one.
+    const r2 = records();
+    r2.search.push({ machine: "m1", node: 2, geneId: G1, latencyMs: 2_500, found: false });
+    expect(analyze(r2).search).toMatchObject({ count: 4, found: 2, successRate: 0.5, sameNode: { count: 0, found: 0 } });
+  });
+
   it("takes CPU over each node's whole run, since ps counts whole seconds", () => {
     // One node sampled every 5 s; ps says 0,0,0,1,1,1,2 s. Per interval that
     // is 0 or 20 % (median 0); over the 30 s it is 2 / 30 = 6.67 %.

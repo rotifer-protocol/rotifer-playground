@@ -282,6 +282,9 @@ describe("cloud runs past up (fake ssh)", () => {
         // node-host.sh connected / probe on a worker, as FAKE_CONNECTED ("C T") and FAKE_PROBE (a TCP state) say.
         'if grep -q "node-host.sh\\" connected" "$FAKE_LOG/ssh.$n.stdin"; then echo "${FAKE_CONNECTED:-10 10}"; fi',
         'if grep -q "node-host.sh\\" .*probe" "$FAKE_LOG/ssh.$n.stdin"; then printf "/ip4/198.51.100.1/tcp/19000/p2p/12D3KooWFake\\t%s\\n" "${FAKE_PROBE:-open}"; fi',
+        // `run` asks a worker how many nodes it started (FAKE_NODES) and an announced gene's id.
+        'if grep -qF "END { print NR - 1 }" "$FAKE_LOG/ssh.$n.stdin"; then echo "${FAKE_NODES:-10}"; fi',
+        `if grep -qF "select(.gene ==" "$FAKE_LOG/ssh.$n.stdin"; then echo "v2:${"a".repeat(64)}"; fi`,
         "exit 0",
         "",
       ].join("\n"),
@@ -833,6 +836,50 @@ describe("cloud runs past up (fake ssh)", () => {
     const c = cloudRun("start-ok", "CLI=/usr/local/bin/rotifer\n");
     const ok = sh("loadtest.sh", start(c.dir, "19100"), c.env);
     expect(ok.code, ok.err).toBe(0);
+  });
+
+  it("run never searches from the node that published the gene (T-252 b3-0i: 12 of 120 did)", () => {
+    // One worker with two nodes: every search is on the publisher's machine,
+    // so a pick that may land on the publisher does so half the time and
+    // twelve announcements catch it (chance of missing it: 1 in 4096).
+    const { dir, log, env } = cloudRun("run-pick");
+    const r = sh("loadtest.sh", ["run", "--run-dir", dir, "--announcements", "12", "--interval-seconds", "1",
+      "--collect-seconds", "30", "--settle-seconds", "0"], { ...env, FAKE_NODES: "2" });
+    expect(r.code, r.err).toBe(0);
+    const nodeOf = (s: string, cmd: string) => s.match(new RegExp(`'${cmd}' '--node' '(\\d+)'`))?.[1];
+    const pairs: [string, string][] = [];
+    let pub: string | undefined;
+    for (const s of scripts(log)) {
+      pub = nodeOf(s, "announce") ?? pub;
+      const searched = nodeOf(s, "search");
+      if (searched) pairs.push([pub!, searched]);
+    }
+    expect(pairs).toHaveLength(12);
+    for (const [p, s] of pairs) expect(s, `announced on node ${p}, searched on node ${s}`).not.toBe(p);
+  }, 60_000);
+
+  it("pick_search_node: any node but the publisher on its machine, any node elsewhere, none when it is alone", () => {
+    const run = (body: string) =>
+      spawnSync("bash", ["-c", `eval "$(sed -n '/^pick_search_node() {/,/^}/p' "$0")"; ${body}`, join(DIR, "loadtest.sh")], {
+        encoding: "utf-8",
+      });
+    const pick = (args: string) => run(`pick_search_node ${args}`);
+    // Every publisher 1..10, R 0..39, on the same machine and on another: one line "pub where node" each.
+    const out = run(`for p in $(seq 10); do for r in $(seq 0 39); do for w in same other; do
+      echo "$p $w $(pick_search_node "$p" 10 "$w" "$r")"; done; done; done`).stdout.trim().split("\n");
+    expect(out).toHaveLength(800);
+    for (let pub = 1; pub <= 10; pub++) {
+      const picked = (where: string) => new Set(out.filter((l) => l.startsWith(`${pub} ${where} `)).map((l) => l.split(" ")[2]));
+      const same = picked("same");
+      const other = picked("other");
+      const all = Array.from({ length: 10 }, (_, i) => String(i + 1));
+      expect([...same].sort(), `publisher ${pub}, same machine`).toEqual(all.filter((n) => n !== String(pub)).sort());
+      expect([...other].sort(), `publisher ${pub}, another machine`).toEqual(all.sort());
+    }
+    const alone = pick("1 1 same 7");
+    expect(alone.status).not.toBe(0);
+    expect(alone.stdout).toBe("");
+    expect(pick("1 1 other 7").stdout.trim()).toBe("1");
   });
 
   it("install waits for ssh on every machine before using it (fix 2)", () => {

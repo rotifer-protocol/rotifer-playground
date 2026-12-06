@@ -200,6 +200,65 @@ describe("loadtest scripts", () => {
  * asking for rotifer-node-status gets a bootstrap address on FAKE_BOOT_PORT.
  * No machine, no API call.
  */
+// `nft list ruleset` on a bootstrap machine: deploy/p2p-server's table as
+// b3-0g-b1 listed it (results/b3-0g-b1/diag/bootstrap.txt), sets left out.
+const ROTIFER_TABLE = `table inet rotifer {
+	chain input {
+		type filter hook input priority filter; policy drop;
+		iif "lo" accept
+		ct state invalid drop
+		ct state established,related accept
+		ip protocol icmp accept
+		meta l4proto ipv6-icmp accept
+		tcp dport 22 accept
+		ip saddr 209.250.255.177 tcp dport 19000 counter packets 575 bytes 34500 accept comment "rotifer-loadtest-workers"
+		tcp dport 19000 ct state new add @p2p_conn { ip saddr ct count over 20 } update @p2p_dropped { ip saddr } counter name "p2p_conn_drops" drop
+		tcp dport 19000 ct state new update @p2p_rate { ip saddr limit rate over 30/minute burst 20 packets } update @p2p_dropped { ip saddr } counter name "p2p_rate_drops" drop
+		meta nfproto ipv4 tcp dport 19000 accept
+	}
+	chain output {
+		type filter hook output priority filter; policy accept;
+		oif "lo" accept
+	}
+}
+`;
+// ufw enabled with its defaults (deny incoming, SSH allowed), as iptables-nft
+// shows it to nft: one table per family, policy drop on INPUT. Hand-written
+// from ufw's chain layout, not captured from a machine.
+const ufwTable = (family: "ip" | "ip6", userRules: string[] = []) => `table ${family} filter {
+	chain INPUT {
+		type filter hook input priority filter; policy drop;
+		counter packets 1203 bytes 98123 jump ufw-before-logging-input
+		counter packets 1203 bytes 98123 jump ufw-before-input
+		counter packets 575 bytes 34500 jump ufw-after-input
+		counter packets 575 bytes 34500 jump ufw-after-logging-input
+		counter packets 575 bytes 34500 jump ufw-reject-input
+		counter packets 575 bytes 34500 jump ufw-track-input
+	}
+	chain FORWARD {
+		type filter hook forward priority filter; policy drop;
+		counter packets 0 bytes 0 jump ufw-before-forward
+	}
+	chain OUTPUT {
+		type filter hook output priority filter; policy accept;
+		counter packets 900 bytes 80000 jump ufw-before-output
+	}
+	chain ufw-before-input {
+		iifname "lo" counter packets 0 bytes 0 accept
+		ct state related,established counter packets 1100 bytes 90000 accept
+		ct state invalid counter packets 0 bytes 0 jump ufw-logging-deny
+		ct state invalid counter packets 0 bytes 0 drop
+		counter packets 590 bytes 35400 jump ufw-user-input
+	}
+	chain ufw-user-input {
+		meta l4proto tcp tcp dport 22 counter packets 15 bytes 900 accept
+${userRules.map((r) => `\t\t${r}\n`).join("")}	}
+	chain ufw-reject-input {
+	}
+}
+`;
+const UFW = ROTIFER_TABLE + ufwTable("ip") + ufwTable("ip6");
+
 describe("cloud runs past up (fake ssh)", () => {
   const BIN = join(ROOT, "fake-ssh-bin");
   const EXAMPLE = join(DIR, "..", "p2p-server", "rotifer-p2p.env.example");
@@ -214,6 +273,8 @@ describe("cloud runs past up (fake ssh)", () => {
         "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/ssh.args\"",
         'cat >"$FAKE_LOG/ssh.$n.stdin"',
         'if (( n <= ${FAKE_SSH_FAIL:-0} )); then echo "Connection closed by UNKNOWN port 65535" >&2; exit 255; fi',
+        // firewall_check reads the ruleset: FAKE_RULESET (a file), else rotifer's table alone.
+        'if grep -q "^# loadtest firewall check" "$FAKE_LOG/ssh.$n.stdin"; then cat "${FAKE_RULESET:-$(dirname "$0")/ruleset-default}"; fi',
         // A script that contains FAKE_FAIL_ON fails, as a remote command would.
         'if [ -n "${FAKE_FAIL_ON:-}" ] && grep -qF "$FAKE_FAIL_ON" "$FAKE_LOG/ssh.$n.stdin"; then echo "failed here" >&2; exit 1; fi',
         // The bootstrap diag script also runs rotifer-node-status: only the address lookup is answered.
@@ -225,6 +286,7 @@ describe("cloud runs past up (fake ssh)", () => {
         "",
       ].join("\n"),
     );
+    writeFileSync(join(BIN, "ruleset-default"), ROTIFER_TABLE);
     writeFileSync(join(BIN, "scp"), ["#!/bin/bash", "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/scp.args\"", "exit 0", ""].join("\n"));
     chmodSync(join(BIN, "ssh"), 0o755);
     chmodSync(join(BIN, "scp"), 0o755);
@@ -443,6 +505,131 @@ describe("cloud runs past up (fake ssh)", () => {
       expect(r.code).toBe(1);
       expect(r.err).toContain("could not let the workers past the per-IP limits on t1-b1");
       expect(r.out).not.toContain("install: done on every machine");
+    });
+  });
+
+  // b3-0g (12-06): the allow rule counted 575 SYNs and none got an answer:
+  // past table inet rotifer, something else on the input hook dropped them.
+  describe("another firewall on a bootstrap machine's input hook (T-252 b3-0g)", () => {
+    const ruleset = (tag: string, text: string) => {
+      const f = join(ROOT, `ruleset-${tag}`);
+      writeFileSync(f, text);
+      return f;
+    };
+    const nodeStarted = (log: string) =>
+      existsSync(join(log, "ssh.args")) && scripts(log).some((x) => /node-host\.sh" start/.test(x));
+
+    it("start fails on ufw's default deny, naming the table, the chain and the policy, and starts no node", () => {
+      const c = cloudRun("fw-ufw", "CLI=/usr/local/bin/rotifer\n");
+      const r = sh("loadtest.sh", start(c.dir, "19100"), { ...c.env, FAKE_RULESET: ruleset("ufw", UFW) });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("start: another firewall on a bootstrap machine drops TCP port 19000 before any node can connect");
+      expect(r.err).toContain("t1-b1:\n    table ip filter, chain INPUT: policy drop");
+      expect(r.err).toContain("(no rule in table ip filter accepts tcp dport 19000)");
+      expect(r.err).toContain("Nothing was changed");
+      expect(r.err, "IPv6 tables cannot drop the IPv4 port").not.toContain("table ip6 filter");
+      expect(r.err, "deploy/p2p-server's own table is not reported").not.toContain("inet rotifer,");
+      expect(nodeStarted(c.log), "no node started").toBe(false);
+    });
+
+    it("install fails on it too, after installing and adding the allow rule", () => {
+      const c = cloudRun("fw-install");
+      const r = sh("loadtest.sh", install(c.dir), { ...c.env, FAKE_RULESET: ruleset("ufw-i", UFW) });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("install: another firewall on a bootstrap machine drops TCP port 19000");
+      expect(r.out).toContain("install: t1-b1 lets 1 worker(s) past its per-IP limits on port 19000");
+      expect(r.out).not.toContain("install: done on every machine");
+      // Reported only: nothing sent to the machine touches ufw or that table.
+      expect(scripts(c.log).some((x) => /ufw (disable|allow)|delete table ip filter|flush/.test(x))).toBe(false);
+    });
+
+    for (const [what, text, says] of [
+      ["a distribution's inet filter table with policy drop",
+        `${ROTIFER_TABLE}table inet filter {\n\tchain input {\n\t\ttype filter hook input priority filter; policy drop;\n\t\ttcp dport 22 accept\n\t}\n}\n`,
+        "table inet filter, chain input: policy drop"],
+      ["a reject rule for the port in a policy-accept chain",
+        `${ROTIFER_TABLE}table ip extra {\n\tchain in {\n\t\ttype filter hook input priority 10; policy accept;\n\t\ttcp dport { 19000, 19001 } counter packets 3 bytes 180 reject with tcp reset\n\t}\n}\n`,
+        "table ip extra, chain in: tcp dport { 19000, 19001 } counter packets 3 bytes 180 reject with tcp reset"],
+    ] as const) {
+      it(`start fails on ${what}`, () => {
+        const c = cloudRun(`fw-${what.length}`, "CLI=/usr/local/bin/rotifer\n");
+        const r = sh("loadtest.sh", start(c.dir, "19100"), { ...c.env, FAKE_RULESET: ruleset(`bad-${what.length}`, text) });
+        expect(r.code).toBe(1);
+        expect(r.err).toContain(says);
+        expect(nodeStarted(c.log)).toBe(false);
+      });
+    }
+
+    for (const [what, text] of [
+      ["only deploy/p2p-server's table", ROTIFER_TABLE],
+      ["ufw with the port allowed", ROTIFER_TABLE + ufwTable("ip", ["meta l4proto tcp tcp dport 19000 counter packets 0 bytes 0 accept"])],
+      ["ufw with a port range allowed", ROTIFER_TABLE + ufwTable("ip", ["meta l4proto tcp tcp dport 19000-19200 counter packets 0 bytes 0 accept"])],
+      ["ufw with a port set allowed", ROTIFER_TABLE + ufwTable("ip", ["tcp dport { 22, 19000 } accept"])],
+      ["ufw with the port allowed to one address", ROTIFER_TABLE + ufwTable("ip", ["ip daddr 45.76.93.21 tcp dport 19000 counter packets 0 bytes 0 accept"])],
+      ["ufw on IPv6 only", ROTIFER_TABLE + ufwTable("ip6")],
+      ["Ubuntu's default inet filter table (no policy)", `${ROTIFER_TABLE}table inet filter {\n\tchain input {\n\t\ttype filter hook input priority filter;\n\t}\n}\n`],
+      ["a drop rule limited to another port", `${ROTIFER_TABLE}table ip extra {\n\tchain in {\n\t\ttype filter hook input priority 10; policy accept;\n\t\ttcp dport 25 drop\n\t\tct state invalid drop\n\t}\n}\n`],
+    ] as const) {
+      it(`start goes on with ${what}`, () => {
+        const c = cloudRun(`fw-ok-${what.length}`, "CLI=/usr/local/bin/rotifer\n");
+        const r = sh("loadtest.sh", start(c.dir, "19100"), { ...c.env, FAKE_RULESET: ruleset(`ok-${what.length}`, text) });
+        expect(r.code, r.err).toBe(0);
+        expect(r.out).toContain("start: nodes connected: t1-w1 10/10");
+      });
+    }
+
+    it("start fails when deploy/p2p-server's own table is not loaded", () => {
+      const c = cloudRun("fw-none", "CLI=/usr/local/bin/rotifer\n");
+      const r = sh("loadtest.sh", start(c.dir, "19100"), { ...c.env, FAKE_RULESET: ruleset("empty", "") });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("t1-b1 has no 'table inet rotifer'");
+    });
+
+    it("fetch brings back firewall.txt from every machine, and it reads differently with and without ufw", () => {
+      const c = cloudRun("fw-diag");
+      expect(sh("loadtest.sh", ["fetch", "--run-dir", c.dir], c.env).code).toBe(0);
+      const args = lines(join(c.log, "ssh.args"));
+      const fw = scripts(c.log).map((s, i) => ({ s, to: args[i] })).filter((x) => x.s.includes("## ufw status verbose"));
+      expect(fw.map((x) => x.to.match(/root@([0-9.]+)/)?.[1]).sort()).toEqual(["198.51.100.1", "198.51.100.2"]);
+      // Run that script on two machines, with stand-ins for the commands.
+      const machine = (tag: string, tools: Record<string, string>) => {
+        const home = join(ROOT, `fw-home-${tag}`);
+        const bin = join(home, "bin");
+        mkdirSync(bin, { recursive: true });
+        for (const [cmd, out] of Object.entries(tools)) {
+          writeFileSync(join(bin, cmd), `#!/bin/bash\ncat <<'OUT'\n${out}OUT\n`);
+          chmodSync(join(bin, cmd), 0o755);
+        }
+        const r = spawnSync("bash", ["-c", fw[0].s], { env: { PATH: `${bin}:/usr/bin:/bin`, MACHINE_HOME: home }, encoding: "utf-8" });
+        expect(r.status, r.stderr).toBe(0);
+        return readFileSync(join(home, "lt-out", "diag", "firewall.txt"), "utf-8");
+      };
+      const nstat = "IpInReceives 1200 0.0\nTcpExtListenDrops 0 0.0\nTcpExtListenOverflows 0 0.0\nTcpExtTCPReqQFullDrop 0 0.0\nTcpExtSyncookiesSent 0 0.0\n";
+      const withUfw = machine("ufw", {
+        nft: UFW,
+        ufw: "Status: active\nLogging: on (low)\nDefault: deny (incoming), allow (outgoing), deny (routed)\n\nTo Action From\n22/tcp ALLOW IN Anywhere\n",
+        "iptables-save": "*filter\n:INPUT DROP [0:0]\n-A INPUT -j ufw-before-input\nCOMMIT\n",
+        "ip6tables-save": "*filter\n:INPUT DROP [0:0]\nCOMMIT\n",
+        ss: "",
+        nstat,
+      });
+      const without = machine("plain", { nft: ROTIFER_TABLE, ss: "", nstat });
+      expect(withUfw).toContain("Status: active");
+      expect(withUfw).toContain("table ip filter {");
+      expect(withUfw).toContain(":INPUT DROP [0:0]");
+      expect(without).toContain("(ufw: not present on this machine)");
+      expect(without).toContain("(iptables-save: not present on this machine)");
+      expect(without).toContain("(ip6tables-save: not present on this machine)");
+      expect(without).not.toContain("table ip filter");
+      for (const out of [withUfw, without]) {
+        expect(out).toContain("table inet rotifer {");
+        expect(out).toMatch(/## TCP sockets in SYN-RECV[^\n]*\n *0\n/);
+        for (const k of ["TcpExtListenDrops 0", "TcpExtListenOverflows 0", "TcpExtTCPReqQFullDrop 0", "TcpExtSyncookiesSent 0"]) {
+          expect(out).toContain(k);
+        }
+        expect(out, "only the four counters").not.toContain("IpInReceives");
+      }
+      expect(withUfw).not.toEqual(without);
     });
   });
 

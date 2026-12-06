@@ -125,10 +125,25 @@ accept the run's worker IPs on the bootstrap port (comment
 `rotifer-loadtest-workers`, with a counter). **The per-IP limits are not
 part of what a load test measures.** `deploy/p2p-server` itself is
 unchanged. `install` stops before installing anything if a worker has no
-IPv4 address, and fails if a bootstrap machine does not take the rule.
+IPv4 address, and fails if a bootstrap machine does not take the rule,
+printing the remote exit status and what the machine wrote to stderr.
 Anything that reloads the firewall (`rotifer-quota load`: a restart, a
 reboot, a new billing period) removes the rule; run `install` again.
 `fetch` shows it, with its counter, in `bootstrap.txt`.
+
+**`install` lets the run's ports through ufw.** On b3-0h (12-06) the
+provider's Ubuntu 24.04 image had ufw on, on the bootstrap machine and the
+worker alike (deny incoming, only 22/tcp allowed). So, where ufw is
+active, `install` runs `ufw allow` on every machine, and nothing else:
+ufw stays on and keeps its other rules.
+
+| Machine | Port let through ufw | Why |
+|---|---|---|
+| bootstrap | `--bootstrap-port` (`19000/tcp`) | the only port its node listens on |
+| worker | `--port-from`..`--port-to` (`19000:19200/tcp`) | `start` puts its nodes in that range, listening on every address; other machines dial them (the bootstrap node's identify and AutoNAT dial-backs, nodes that found each other through it). `up`'s provider firewall already lets that range in, from the run's machines only |
+
+Where ufw is missing or inactive, nothing is changed. A ufw that does not
+show the rule afterwards stops `install`.
 
 **No other firewall may drop the bootstrap port.** A packet must pass every
 nftables table on the input hook; an accept in `table inet rotifer` does not
@@ -139,10 +154,12 @@ and stop when another IPv4 table hooked on input drops by policy, or has a
 drop or reject rule for the port, and no rule in that table accepts the
 port. The message names the machine, the table, the chain and the rule. A
 typical source is ufw enabled in the provider's image, which iptables-nft
-shows as `table ip filter`, chain `INPUT`, `policy drop`. This is
-reported, never changed: let the port through on the machine (or ask), or
-run `down`. A table counts as letting the port through when it has any
-accept rule naming it, even one limited to some addresses.
+shows as `table ip filter`, chain `INPUT`, `policy drop`; `install`
+lets the port through it first (above), so after `install` the check
+passes unless something else drops the port. Anything else is reported,
+never changed: let the port through on the machine (or ask), or run
+`down`. A table counts as letting the port through when it has any accept
+rule naming it, even one limited to some addresses.
 
 **Stopping the bill.** `down` deletes every machine the provider lists under
 the run's label or tag, deletes the firewall, then counts what is still

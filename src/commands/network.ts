@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { ensurePrivateDir, tightenPrivateFile } from "../utils/private-fs.js";
+import { daemonArgs, nodeOptionsFrom, type NodeFlags } from "../utils/daemon-argv.js";
 import {
   geneIdV2,
   loadNodeIdentity,
@@ -334,35 +335,9 @@ function printSearch(out: NetworkSearchOutput): void {
   }
 }
 
-/** Arguments for the hidden `network __daemon` subcommand that `start` spawns. */
-export function daemonArgs(
-  host: string,
-  port: number,
-  bootstrapPeers: string[],
-  shouldUseMdns: boolean,
-  node: P2pNodeOptions = {},
-): string[] {
-  const args = ["network", "__daemon", "--host", host, "--port", String(port)];
-  for (const peer of bootstrapPeers) {
-    args.push("--bootstrap", peer);
-  }
-  if (!shouldUseMdns) args.push("--no-mdns");
-  for (const relay of node.relays ?? []) args.push("--relay", relay);
-  if (node.relayServer) args.push("--relay-server");
-  for (const addr of node.announce ?? []) args.push("--announce", addr);
-  if (node.maxInbound !== undefined) args.push("--max-inbound", String(node.maxInbound));
-  if (node.maxPending !== undefined) args.push("--max-pending", String(node.maxPending));
-  return args;
-}
-
-/** The relay and connection-limit flags `start` and `__daemon` share (T-231 B2 design §8 PR-②). */
-interface NodeFlags {
-  relay?: string[];
-  relayServer?: boolean;
-  announce?: string[];
-  maxInbound?: string;
-  maxPending?: string;
-}
+// The daemon's command line lives apart so the lean daemon entry
+// (src/daemon.ts) can read it without loading the CLI (T-252 ③).
+export { daemonArgs, nodeOptionsFrom } from "../utils/daemon-argv.js";
 
 function withNodeFlags(cmd: Command): Command {
   return cmd
@@ -371,24 +346,6 @@ function withNodeFlags(cmd: Command): Command {
     .option("--announce <addr...>", "this node's public address, /ip4/<public IPv4>/tcp/<port> only")
     .option("--max-inbound <n>", "most established inbound connections (default 50)")
     .option("--max-pending <n>", "most connections in their handshake, both directions (default 20)");
-}
-
-/** `flags` as node options, or what is wrong with them. Unset flags stay unset. */
-export function nodeOptionsFrom(flags: NodeFlags): P2pNodeOptions | { error: string } {
-  const count = (v: string | undefined, name: string): number | undefined | string => {
-    if (v === undefined) return undefined;
-    return /^[1-9][0-9]*$/.test(v) && Number(v) <= 0xffffffff ? Number(v) : `${name} must be a whole number of 1 or more, got "${v}"`;
-  };
-  const maxInbound = count(flags.maxInbound, "--max-inbound");
-  const maxPending = count(flags.maxPending, "--max-pending");
-  for (const v of [maxInbound, maxPending]) if (typeof v === "string") return { error: v };
-  return {
-    ...(flags.relay?.length ? { relays: flags.relay } : {}),
-    ...(flags.relayServer ? { relayServer: true } : {}),
-    ...(flags.announce?.length ? { announce: flags.announce } : {}),
-    ...(maxInbound !== undefined ? { maxInbound: maxInbound as number } : {}),
-    ...(maxPending !== undefined ? { maxPending: maxPending as number } : {}),
-  };
 }
 
 /**
@@ -424,6 +381,9 @@ function isLoopbackHost(host: string): boolean {
   return host === "localhost" || host === "::1" || host.startsWith("127.");
 }
 
+/** The lean daemon entry, next to the CLI's own `index.js`. */
+export const DAEMON_ENTRY = join(__dirname, "..", "daemon.js");
+
 /** Spawn the daemon as a detached background process, logging to ~/.rotifer/daemon.log. */
 function spawnDaemon(
   host: string,
@@ -434,7 +394,8 @@ function spawnDaemon(
 ): void {
   ensurePrivateDir(ROTIFER_HOME);
   const logFd = openSync(join(ROTIFER_HOME, "daemon.log"), "a");
-  const args = [process.argv[1], ...daemonArgs(host, port, bootstrapPeers, shouldUseMdns, node)];
+  // dist/daemon.js, not the CLI: the daemon needs none of the commands (T-252 ③).
+  const args = [DAEMON_ENTRY, ...daemonArgs(host, port, bootstrapPeers, shouldUseMdns, node)];
   const child = spawn(process.execPath, args, {
     detached: true,
     stdio: ["ignore", logFd, logFd],

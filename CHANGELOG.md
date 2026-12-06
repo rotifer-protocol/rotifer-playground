@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.41.1](https://github.com/rotifer-protocol/rotifer-playground/compare/v0.41.0...v0.41.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **deps:** upgrade curve25519-dalek to 5.1.0 and accept RUSTSEC-2026-0620 for 4.1.3 until 2027-02-28 ([#649](https://github.com/rotifer-protocol/rotifer-playground/issues/649)) ([f167346](https://github.com/rotifer-protocol/rotifer-playground/commit/f1673464c4534e3ee54737ef15623fc160ef6f5a))
+* **loadtest:** check nodes connect after start, and bring back diagnostics from every machine (T-252) ([#651](https://github.com/rotifer-protocol/rotifer-playground/issues/651)) ([c8b5691](https://github.com/rotifer-protocol/rotifer-playground/commit/c8b5691496fcdbe666fde63db67a7249ca0db95e))
+* **loadtest:** list Vultr machines whole and filter here; retry calls, never create twice (T-252) ([#648](https://github.com/rotifer-protocol/rotifer-playground/issues/648)) ([43b9c58](https://github.com/rotifer-protocol/rotifer-playground/commit/43b9c58b953855eb052b48a08ef2193267fa3d86))
+
 ## [0.41.0](https://github.com/rotifer-protocol/rotifer-playground/compare/v0.40.0...v0.41.0) (2026-11-29)
 
 

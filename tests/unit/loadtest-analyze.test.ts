@@ -188,6 +188,14 @@ describe("loadtest analyze", () => {
     expect(md).toContain("| Process memory per node, max: RSS / RssAnon / PSS | 30 / 15 / 18 MB (RSS slope 5 MB/h) | not budgeted | report only |");
   });
 
+  it("says the P2P memory is narrower than the memory breakdown's P2P part (T-252 ① rework)", () => {
+    const md = markdown(analyze(records()));
+    expect(md).toContain("the routing table (its reserved buckets, about 1.7 MB, plus addresses)");
+    expect(md).toContain(
+      'It is narrower than the memory breakdown\'s "P2P part" (5–9 MB): connection buffers, the tokio runtime, allocator free space and the V8 heap are not in it, only in process memory.',
+    );
+  });
+
   it("takes CPU over each node's whole run, since ps counts whole seconds", () => {
     // One node sampled every 5 s; ps says 0,0,0,1,1,1,2 s. Per interval that
     // is 0 or 20 % (median 0); over the 30 s it is 2 / 30 = 6.67 %.

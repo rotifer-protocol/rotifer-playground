@@ -259,7 +259,7 @@ counted as missing it.
 |---|---|---|
 | Broadcast delay P90 and max, missing ratio | arrival − publication, per (node, announcement) | P90 < 5 s, none missing |
 | Search P50 and success rate | `search.jsonl` (`POST /search` latency), searches from a node other than the publisher; `run` never searches from the publisher, and a search an older run made there is counted apart (`search.sameNode`): a node does not count itself as a provider | P50 < 2 s |
-| P2P memory max and growth (MB/h) | the `memory` each node reports in `/status`: routing table, DHT store and received buffer counted, GossipSub's caches estimated from recent traffic (on their own row) | < 50 MB |
+| P2P memory max and growth (MB/h) | the `memory` each node reports in `/status`: routing table (by its reserved capacity: 256 buckets of 20 entries, about 1.7 MB even when empty, plus addresses), DHT store (by its maps' slots) and received buffer counted, GossipSub's caches estimated from recent traffic (on their own row). Narrower than the "P2P part" (5–9 MB) of the memory breakdown cited in plan §6 D-15: connection buffers, the tokio runtime, allocator free space and the V8 heap are not in it | < 50 MB |
 | Process memory max: RSS, RssAnon, PSS | RSS from `ps`; RssAnon (`/proc/<pid>/status`) and PSS (`/proc/<pid>/smaps_rollup`) on Linux, "unavailable" elsewhere. The whole daemon: Node.js, the native node, their libraries | reported only |
 | CPU, median and max over nodes | CPU time over each node's whole run, from `/proc/<pid>/stat` on Linux (clock ticks); `ps` elsewhere counts whole seconds only | < 2 % |
 | Bandwidth per node | machine byte counters (`/proc/net/dev`) ÷ nodes on it | < 10 KB/s |

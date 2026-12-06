@@ -3629,12 +3629,12 @@ fn dial_tagged(
 /// [`outbound::SHORTFALL_WALK_EVERY`]; the caller owns the walk queries).
 /// [`Node::memory`]'s answer, from the event loop's state.
 fn p2p_memory(swarm: &mut Swarm<NodeBehaviour>, received: &ReceivedMessages, gossip: &GossipTraffic) -> P2pMemory {
-    let (mut routing_entries, mut routing_bytes) = (0, 0);
+    let (mut routing_entries, mut routing_bytes) = (0, memory::routing_table_reserve(kad::K_VALUE.get()));
     for bucket in swarm.behaviour_mut().kademlia.kbuckets() {
         for entry in bucket.iter() {
             routing_entries += 1;
-            routing_bytes += memory::ROUTING_ENTRY
-                + entry.node.value.iter().map(|a| a.as_ref().len() + gene_store::MULTIADDR_HEAP).sum::<usize>();
+            routing_bytes +=
+                entry.node.value.iter().map(|a| a.as_ref().len() + gene_store::MULTIADDR_HEAP).sum::<usize>();
         }
     }
     let dht = swarm.behaviour_mut().kademlia.store_mut().memory();
@@ -5266,7 +5266,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let mut a = test_node(&dir, "mem-a", cfg(0));
         a.start().expect("A start");
-        assert_eq!(a.memory().expect("A answers"), P2pMemory::default(), "a fresh node holds nothing");
+        // A fresh node knows no peer, yet its routing table already holds its
+        // 256 buckets' reserved entries (about 1.7 MB); nothing else.
+        let reserve = memory::routing_table_reserve(kad::K_VALUE.get());
+        assert!(reserve >= 1_500_000, "{reserve}");
+        assert_eq!(
+            a.memory().expect("A answers"),
+            P2pMemory { routing_bytes: reserve, ..P2pMemory::default() },
+            "a fresh node holds only the routing table's reserve"
+        );
         let mut cfg_b = cfg(0);
         cfg_b.bootstrap_peers = a.listen_addrs();
         let mut b = test_node(&dir, "mem-b", cfg_b);
@@ -5284,7 +5292,8 @@ mod tests {
 
         let mb = b.memory().expect("B answers");
         assert!(mb.routing_entries >= 1, "A is in B's routing table: {mb:?}");
-        assert!(mb.routing_bytes >= mb.routing_entries * memory::ROUTING_ENTRY, "{mb:?}");
+        // Each entry adds its addresses' bytes to the reserve.
+        assert!(mb.routing_bytes > reserve + mb.routing_entries * gene_store::MULTIADDR_HEAP, "{mb:?}");
         let received = b.received_messages();
         assert_eq!(mb.received_messages, received.len(), "{mb:?}");
         let payloads: usize = received.iter().map(|m| m.topic.len() + m.data.len()).sum();

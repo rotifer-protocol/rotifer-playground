@@ -28,9 +28,13 @@
  *
  * Memory: RFC §9.1's 50 MB covers the routing table, message cache and DHT
  * store, so that is what is judged: the `memory` each node reports in
- * /status (its GossipSub part estimated, shown on its own row). The whole
- * process (RSS, and on Linux RssAnon and PSS) holds the runtime and
- * libraries too; it is reported, not compared with the budget.
+ * /status (the routing table by its reserved capacity, about 1.7 MB even
+ * when empty; its GossipSub part estimated, shown on its own row). It is
+ * narrower than the "P2P part" (5–9 MB) of the v0.9.5 memory breakdown that
+ * plan §6 D-15 cites: connection buffers, the tokio runtime, allocator free
+ * space and the V8 heap are not in it. The whole process (RSS, and on Linux
+ * RssAnon and PSS) holds all of those; it is reported, not compared with
+ * the budget.
  */
 import { mkdirSync, readFileSync, readdirSync, existsSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -467,7 +471,7 @@ export function markdown(rep: Report): string {
     }`,
     `Clock offsets against the orchestrator (ms): ${Object.keys(rep.clocks).length ? Object.entries(rep.clocks).map(([m, o]) => `${m} ${o}`).join(", ") : "none recorded"}.`,
     "",
-    "Bandwidth is each machine's network bytes shared by its nodes; CPU is each node's process time over its whole run, not split into idle and busy. P2P memory is what each node reports holding for RFC §9.1's three parts: the routing table, DHT store and received buffer counted, GossipSub's caches estimated from recent traffic. Process memory is the whole daemon (Node.js, the native node, their libraries); RssAnon and PSS come from Linux /proc and are unavailable elsewhere.",
+    "Bandwidth is each machine's network bytes shared by its nodes; CPU is each node's process time over its whole run, not split into idle and busy. P2P memory is what each node reports holding for RFC §9.1's three parts: the routing table (its reserved buckets, about 1.7 MB, plus addresses), DHT store and received buffer counted, GossipSub's caches estimated from recent traffic. It is narrower than the memory breakdown's \"P2P part\" (5–9 MB): connection buffers, the tokio runtime, allocator free space and the V8 heap are not in it, only in process memory. Process memory is the whole daemon (Node.js, the native node, their libraries); RssAnon and PSS come from Linux /proc and are unavailable elsewhere.",
     "",
   ];
   return lines.join("\n");

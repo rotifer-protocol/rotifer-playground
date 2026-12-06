@@ -4,7 +4,8 @@
 //! is reported apart, by whoever reads the process (RSS, PSS).
 //!
 //! Counted from what the node holds:
-//! - routing table: per Kademlia entry, [`ROUTING_ENTRY`] plus its addresses;
+//! - routing table: its reserved capacity ([`routing_table_reserve`], about
+//!   1.7 MB however few peers it knows) plus each entry's address bytes;
 //! - DHT store: [`super::gene_store::GeneStore::memory`];
 //! - received buffer: the announcements kept for the API, payload plus struct.
 //!
@@ -16,9 +17,29 @@
 
 use std::time::{Duration, Instant};
 
-/// Kademlia routing-table entry beyond its addresses: the key (PeerId and its
-/// 32-byte hash), the address list's header, the bucket slot. Estimated.
-pub const ROUTING_ENTRY: usize = 160;
+/// Buckets in libp2p-kad's routing table (`kbucket.rs` `NUM_BUCKETS`). Every
+/// one is built with the table, empty or not.
+pub const KBUCKETS: usize = 256;
+
+/// The routing table's own allocation, held from the moment the node starts:
+/// libp2p-kad 0.49 builds all [`KBUCKETS`] buckets at once, each reserving
+/// `bucket_size` entries (`Vec::with_capacity`), each entry a
+/// `Node<KBucketKey<PeerId>, Addresses>` with up to 6 addresses inline.
+/// On top come the bucket structs themselves (node vector, capacity, first
+/// connected position, an optional pending entry, its timeout), which are
+/// libp2p-private, so their size is put together from their fields.
+/// Addresses beyond the inline ones' heap bytes are counted per entry by the
+/// caller. `tests/p2p_memory_heap.rs` checks this against what
+/// `kad::Behaviour::new` allocates.
+pub fn routing_table_reserve(bucket_size: usize) -> usize {
+    use libp2p::{PeerId, kad};
+    let node = size_of::<(kad::KBucketKey<PeerId>, kad::Addresses)>();
+    // PendingNode: the node, its status (one byte) and when it may replace one.
+    let pending = (node + size_of::<Instant>() + 1).next_multiple_of(align_of::<(kad::KBucketKey<PeerId>, Instant)>());
+    let bucket =
+        size_of::<Vec<u8>>() + size_of::<usize>() + size_of::<Option<usize>>() + pending + size_of::<Duration>();
+    KBUCKETS * (bucket + bucket_size * node)
+}
 
 /// GossipSub message cache (`mcache`) entry beyond the payload: the message id
 /// (about 72 bytes, base58 PeerId plus sequence number) kept twice, the

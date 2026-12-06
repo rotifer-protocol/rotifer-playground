@@ -605,53 +605,14 @@ jobs:
         run: |
           # cargo-audit 0.22+ is required to parse current RustSec CVSS 4.0 advisories.
           cargo install cargo-audit@0.22.1 --quiet
-          # One ignore, limited below to one version and an expiry date:
-          # RUSTSEC-2026-0620 for curve25519-dalek 4.1.3. mDNS is on (libp2p 0.57),
-          # and it pulls hickory-proto 0.26.3, which RUSTSEC-2026-0118 / -0119
-          # (hickory-proto DoS) no longer match: unaffected >= 0.26.0-beta.1,
-          # patched >= 0.26.1.
+          # No ignores. mDNS is on (libp2p 0.57), and it pulls hickory-proto 0.26.3,
+          # which RUSTSEC-2026-0118 / -0119 (hickory-proto DoS) no longer match:
+          # unaffected >= 0.26.0-beta.1, patched >= 0.26.1.
           # NOTE: there is no wasmtime ignore, and there should not be one. wasmtime is
           # pinned to the first release that carries the fixes (see Cargo.toml); when a
           # new advisory lands, upgrade — do not add an ignore for the WASM sandbox,
           # since it is the Gene isolation boundary.
-          #
-          # RUSTSEC-2026-0620 (AVX-512 scalar multiplication bug, patched in 5.1.0).
-          # Accepted until 2027-02-28 for curve25519-dalek 4.1.3 only, which comes in
-          # through snow 0.10.0 -> libp2p-noise 0.47.0 -> libp2p 0.57.1; no release of
-          # any of the three drops it yet. Why it does not reach the affected code:
-          #   1. 4.1.3 is compiled only for wasm32. On native targets libp2p-noise uses
-          #      snow's ring resolver; `cargo tree -i curve25519-dalek@4.1.3 --target <t>`
-          #      is empty for all four release targets (x86_64 linux/darwin/windows,
-          #      aarch64 darwin). The workspace is never built for wasm32.
-          #   2. On 4.x the AVX-512 backend needs a nightly rustc (cfg(nightly) from
-          #      its build script); every Rust job here uses the stable toolchain.
-          #   3. snow uses only X25519 (MontgomeryPoint), which the advisory lists as
-          #      unaffected.
-          #   4. rotifer-core and rotifer-napi are publish = false; users get the
-          #      prebuilt addons from the release build.
-          # cargo audit can only ignore an advisory id, not one version of a crate, so
-          # the ignore is passed only while every curve25519-dalek in Cargo.lock below
-          # 5.1.0 is 4.1.3. Any other affected version fails the audit as usual.
-          # Remove this block when a snow release moves to curve25519-dalek >= 5.1.0
-          # and the lockfile drops 4.1.3, or review it on 2027-02-28, when it stops
-          # applying on its own.
-          ignore=()
-          expires="2027-02-28"
-          today="$(date -u +%F)"
-          affected="$(awk '/^name = "curve25519-dalek"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock \
-            | while read -r v; do [ "$(printf '%s\n' "$v" 5.1.0 | sort -V | head -n1)" = 5.1.0 ] || echo "$v"; done \
-            | sort -u | tr '\n' ' ' | sed 's/ $//')"
-          if [ -z "$affected" ]; then
-            echo "::notice::curve25519-dalek 4.1.3 is no longer in Cargo.lock. Remove the RUSTSEC-2026-0620 ignore from this step."
-          elif [ "$affected" != "4.1.3" ]; then
-            echo "::error::RUSTSEC-2026-0620 is accepted for curve25519-dalek 4.1.3 only. Cargo.lock has: ${affected}."
-          elif [[ "$today" > "$expires" ]]; then
-            echo "::error::The RUSTSEC-2026-0620 ignore for curve25519-dalek 4.1.3 expired on ${expires}. Check snow and libp2p-noise for a release on curve25519-dalek >= 5.1.0, then upgrade or review the ignore."
-          else
-            echo "::warning::Ignoring RUSTSEC-2026-0620 for curve25519-dalek 4.1.3 (via snow) until ${expires}."
-            ignore=(--ignore RUSTSEC-2026-0620)
-          fi
-          cargo audit "${ignore[@]}"
+          cargo audit
 
       # 2026-11-17: GHSA-fc5q-39xc-vjpf (picomatch <=4.0.7, ReDoS) was raised
       # to high with no fixed release. picomatch is a dev dependency here

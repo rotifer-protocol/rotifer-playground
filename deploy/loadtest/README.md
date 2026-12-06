@@ -258,7 +258,7 @@ counted as missing it.
 | Number | From | Budget (RFC §9.1) |
 |---|---|---|
 | Broadcast delay P90 and max, missing ratio | arrival − publication, per (node, announcement) | P90 < 5 s, none missing |
-| Search P50 and success rate | `search.jsonl` (`POST /search` latency) | P50 < 2 s |
+| Search P50 and success rate | `search.jsonl` (`POST /search` latency), searches from a node other than the publisher; `run` never searches from the publisher, and a search an older run made there is counted apart (`search.sameNode`): a node does not count itself as a provider | P50 < 2 s |
 | Memory max and growth (MB/h) | RSS from `ps` of each node's daemon process (Node.js and the native node together) | < 50 MB |
 | CPU, median and max over nodes | CPU time over each node's whole run, from `/proc/<pid>/stat` on Linux (clock ticks); `ps` elsewhere counts whole seconds only | < 2 % |
 | Bandwidth per node | machine byte counters (`/proc/net/dev`) ÷ nodes on it | < 10 KB/s |

@@ -45,9 +45,13 @@ Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
       commit SHA, as the official nodes run it, listening on --bootstrap-port;
       then each lets this run's workers past its per-IP connection limits
       on that port (a rule before them), so the run measures the network,
-      not those limits. Fails if another firewall on a bootstrap machine
-      (ufw, say) drops that port, naming the table and rule; start checks
-      the same before any node starts. Nothing is changed on the machine.
+      not those limits. Where ufw is active, it lets the run's ports
+      through ufw (bootstrap machines: that port; workers: P..Q, where
+      their nodes listen) and changes nothing else in it. Then fails if
+      another firewall on a bootstrap machine still drops that port,
+      naming the table and rule; start checks the same before any node
+      starts. A remote step that fails is named with its exit status and
+      what the machine wrote to stderr.
 
   start   --run-dir DIR --nodes-per-machine N --first-port P --batch-size K --batch-pause S
           [--connect-seconds T]
@@ -292,6 +296,8 @@ cmd_install() {
 	require_int bootstrap-quota-bytes 1 1000000000000000
 	[[ "${BOOTSTRAP_PORT:-}" =~ ^[0-9]+$ ]] ||
 		die "$RUN_DIR/run.env has no BOOTSTRAP_PORT: this run was set up by an older loadtest.sh. Run down, then up again with --bootstrap-port"
+	[[ "${PORT_FROM:-}" =~ ^[0-9]+$ && "${PORT_TO:-}" =~ ^[0-9]+$ ]] ||
+		die "$RUN_DIR/run.env has no PORT_FROM and PORT_TO: this run was set up by an older loadtest.sh. Run down, then up again"
 	# Before installing anything: every worker's address, for allow_workers.
 	worker_ips
 	printf 'CLI=/usr/local/bin/rotifer\n' >>"$RUN_DIR/run.env"
@@ -329,9 +335,87 @@ grep -qx \"ROTIFER_P2P_PORT=$BOOTSTRAP_PORT\" /etc/rotifer/p2p.env
 		log "installing $name ($role)"
 		on "$name" "$ip" "$script" || die "install failed on $name"
 	done < <(machines)
+	open_ufw
 	allow_workers
 	firewall_check install
 	printf 'install: done on every machine\n'
+}
+
+# open_ufw: where ufw is active, let the run's ports through it. b3-0h
+# (12-06): on Vultr's Ubuntu 24.04 image ufw was on, on the bootstrap
+# machine and the worker alike (deny incoming, only 22/tcp allowed), so
+# its INPUT policy drop took every SYN to the bootstrap port that table
+# inet rotifer had accepted. A bootstrap machine gets the bootstrap port.
+# A worker gets PORT_FROM..PORT_TO, where start puts its nodes (start
+# refuses node ports outside it): its nodes listen on every address, and
+# other machines dial them (the bootstrap node's identify and AutoNAT
+# dial-backs, nodes that found each other through it); up's provider
+# firewall already lets that range in, from the run's machines only.
+# `ufw allow` only: ufw stays on and its other rules stay. Where ufw is
+# missing or inactive, nothing changes.
+open_ufw() {
+	local name id ip role spec
+	while IFS=$'\t' read -r name id ip role _; do
+		if [[ "$role" == bootstrap ]]; then
+			spec="$BOOTSTRAP_PORT/tcp"
+		elif ((PORT_FROM == PORT_TO)); then
+			spec="$PORT_FROM/tcp"
+		else
+			spec="$PORT_FROM:$PORT_TO/tcp"
+		fi
+		on_or_die "$name" "$ip" "$(ufw_script "$spec")" "could not let $spec through ufw"
+		printf 'install: %s: %s\n' "$name" "${ON_OUT:-ufw step done}"
+	done < <(machines)
+}
+
+# ufw_script SPEC (19000/tcp, 19000:19200/tcp): run as root on a machine.
+ufw_script() {
+	cat <<EOF
+# loadtest ufw
+set -euo pipefail
+trap 'rc=\$?; echo "ufw step, line \$LINENO: \$BASH_COMMAND (exit \$rc)" >&2' ERR
+if ! command -v ufw >/dev/null 2>&1; then echo "ufw not present, nothing to open"; exit 0; fi
+s="\$(ufw status)"
+if ! grep -q '^Status: active' <<<"\$s"; then echo "ufw not active, nothing to open"; exit 0; fi
+ufw allow $1 >/dev/null
+grep -Eq '^$1[[:space:]]+ALLOW' <<<"\$(ufw status)" ||
+	{ echo "ufw status shows no ALLOW for $1 after ufw allow" >&2; exit 1; }
+echo "ufw lets $1 in"
+EOF
+}
+
+# on_or_die NAME IP SCRIPT WHAT: run SCRIPT on the machine as on does, with
+# its standard output in ON_OUT. When it fails, stop, saying WHAT failed on
+# NAME, with the exit status and the last lines the machine wrote to
+# stderr. b3-0h (12-06): the allow rule failed with no reason shown. Not
+# for $(...): die must stop the script, not a subshell.
+on_or_die() {
+	local err rc=0 last
+	err="$(mktemp)"
+	ON_OUT="$(on "$1" "$2" "$3" 2>"$err")" || rc=$?
+	if ((rc == 0)); then
+		cat "$err" >&2
+		rm -f "$err"
+		return 0
+	fi
+	last="$(tail -n 20 "$err")"
+	rm -f "$err"
+	die "$4 on $1: $(exit_reason "$rc")
+  what $1 wrote to stderr:
+$(sed 's/^/    /' <<<"${last:-(nothing)}")"
+}
+
+# exit_reason STATUS: what a remote exit status means, in words.
+exit_reason() {
+	if (($1 == 255)); then
+		printf 'ssh exited 255: the connection or the login failed, or ssh itself did'
+	elif (($1 == 141)); then
+		printf 'exit 141: a command was killed by SIGPIPE (it wrote into a pipe whose reader had gone)'
+	elif (($1 > 128)); then
+		printf 'exit %d: a command was killed by signal %d' "$1" $(($1 - 128))
+	else
+		printf 'exit %d' "$1"
+	fi
 }
 
 # The comment that marks the rule allow_workers adds.
@@ -349,8 +433,8 @@ allow_workers() {
 	local name id ip role
 	worker_ips
 	while IFS=$'\t' read -r name id ip role _; do
-		on "$name" "$ip" "$(allow_workers_script "$WORKER_IPS")" ||
-			die "could not let the workers past the per-IP limits on $name"
+		on_or_die "$name" "$ip" "$(allow_workers_script "$WORKER_IPS")" \
+			"could not let the workers past the per-IP limits"
 		printf 'install: %s lets %d worker(s) past its per-IP limits on port %s\n' "$name" "$WORKER_COUNT" "$BOOTSTRAP_PORT"
 	done < <(machines bootstrap)
 }
@@ -390,10 +474,14 @@ nft list ruleset")" || die "$who: could not read the nftables ruleset on $name"
 $found"
 	done < <(machines bootstrap)
 	[[ -z "$bad" ]] && return 0
+	local changed="Nothing was changed."
+	[[ "$who" == install ]] &&
+		changed="install let the run's ports through ufw where it was active (lines above) and changed nothing else."
 	die "$who: another firewall on a bootstrap machine drops TCP port $BOOTSTRAP_PORT before any node can connect.
   A packet must pass every table on the input hook, so the accept in table inet rotifer does not help:$bad
-  Nothing was changed. Typical source: ufw, enabled in the provider's image ('ufw status verbose',
-  'nft list ruleset' on the machine). Let the port through there, or ask; the machines are still billed: run down."
+  $changed Typical source: ufw, enabled in the provider's image ('ufw status verbose',
+  'nft list ruleset' on the machine), which install lets the port through. Let the port through there, or ask;
+  the machines are still billed: run down."
 }
 
 # foreign_input_drops PORT < `nft list ruleset`: for each ip or inet table
@@ -437,12 +525,16 @@ foreign_input_drops() {
 allow_workers_script() {
 	cat <<EOF
 set -euo pipefail
+trap 'rc=\$?; echo "allow rule, line \$LINENO: \$BASH_COMMAND (exit \$rc)" >&2' ERR
 list() { nft -a list chain inet rotifer input; }
 # One from an earlier install goes first.
 for h in \$(list | awk '/comment "$ALLOW_COMMENT"/ { print \$NF }'); do
 	nft delete rule inet rotifer input handle "\$h"
 done
-h="\$(list | awk '/p2p_conn_drops/ { print \$NF; exit }')"
+# awk reads to the end. One that exits at the first match can close the
+# pipe while nft still writes: nft dies of SIGPIPE, and pipefail ends the
+# script with exit 141 and no message (the likely b3-0h failure).
+h="\$(list | awk '/p2p_conn_drops/ && !h { h = \$NF } END { print h }')"
 [ -n "\$h" ] || { echo "no per-IP limit rule (p2p_conn_drops) in table inet rotifer, chain input" >&2; exit 1; }
 nft -f - <<NFT
 insert rule inet rotifer input position \$h ip saddr { $1 } tcp dport $BOOTSTRAP_PORT counter accept comment "$ALLOW_COMMENT"

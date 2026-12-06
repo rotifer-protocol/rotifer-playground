@@ -539,8 +539,9 @@ describe("cloud runs past up (fake ssh)", () => {
       expect(r.err).toContain("install: another firewall on a bootstrap machine drops TCP port 19000");
       expect(r.out).toContain("install: t1-b1 lets 1 worker(s) past its per-IP limits on port 19000");
       expect(r.out).not.toContain("install: done on every machine");
-      // Reported only: nothing sent to the machine touches ufw or that table.
-      expect(scripts(c.log).some((x) => /ufw (disable|allow)|delete table ip filter|flush/.test(x))).toBe(false);
+      // ufw's own rules aside (install lets the port through ufw since b3-0h),
+      // nothing sent to the machine disables ufw or touches that table.
+      expect(scripts(c.log).some((x) => /ufw disable|delete table ip filter|flush/.test(x))).toBe(false);
     });
 
     for (const [what, text, says] of [
@@ -630,6 +631,190 @@ describe("cloud runs past up (fake ssh)", () => {
         expect(out, "only the four counters").not.toContain("IpInReceives");
       }
       expect(withUfw).not.toEqual(without);
+    });
+  });
+
+  // b3-0h (12-06): ufw on (deny incoming, only 22/tcp), on the bootstrap
+  // machine and the worker; and the allow rule failed with no reason shown.
+  describe("install lets the run's ports through ufw, and says why a remote step failed (T-252 b3-0h)", () => {
+    // Stand-in machines: this ssh runs the ufw step, the allow rule and the
+    // firewall check for real, on stand-in ufw and nft that keep each
+    // machine's state under FAKE_LOG/m-<ip>. Every other script is logged
+    // and succeeds, as with the fake ssh above.
+    const MBIN = join(ROOT, "fake-machine-ssh");
+    const NFT_DIR = join(ROOT, "fake-machine-nft");
+    const UFW_DIR = join(ROOT, "fake-machine-ufw");
+    const CHAIN = [
+      "table inet rotifer { # handle 1",
+      "\tchain input { # handle 2",
+      "\t\ttype filter hook input priority filter; policy drop;",
+      '\t\tiif "lo" accept # handle 10',
+      "\t\tct state invalid drop # handle 11",
+      "\t\tct state established,related accept # handle 12",
+      "\t\ttcp dport 22 accept # handle 15",
+      '\t\ttcp dport 19000 ct state new add @p2p_conn { ip saddr ct count over 20 } update @p2p_dropped { ip saddr } counter name "p2p_conn_drops" drop # handle 16',
+      '\t\ttcp dport 19000 ct state new update @p2p_rate { ip saddr limit rate over 30/minute burst 20 packets } update @p2p_dropped { ip saddr } counter name "p2p_rate_drops" drop # handle 17',
+      "\t\tmeta nfproto ipv4 tcp dport 19000 accept # handle 18",
+      "\t}",
+      "}",
+      "",
+    ].join("\n");
+
+    beforeAll(() => {
+      for (const d of [MBIN, NFT_DIR, UFW_DIR]) mkdirSync(d, { recursive: true });
+      const file = (path: string, body: string[]) => {
+        writeFileSync(path, [...body, ""].join("\n"));
+        chmodSync(path, 0o755);
+      };
+      file(join(MBIN, "ssh"), [
+        "#!/bin/bash",
+        'n=$(( $(cat "$FAKE_LOG/n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$FAKE_LOG/n"',
+        "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/ssh.args\"",
+        'cat >"$FAKE_LOG/ssh.$n.stdin"',
+        'for a in "$@"; do case "$a" in root@*) ip="${a#root@}" ;; esac; done',
+        'm="$FAKE_LOG/m-$ip"; mkdir -p "$m"',
+        'if grep -qE "^# loadtest (ufw|firewall check)|insert rule inet rotifer input" "$FAKE_LOG/ssh.$n.stdin"; then',
+        `  p="${NFT_DIR}"; [ -f "$m/ufw-status" ] && p="$p:${UFW_DIR}"`,
+        '  M="$m" PATH="$p:/usr/bin:/bin" bash "$FAKE_LOG/ssh.$n.stdin"; exit $?',
+        "fi",
+        "exit 0",
+      ]);
+      file(join(MBIN, "scp"), ["#!/bin/bash", "exit 0"]);
+      // ufw: status, and allow PORT/tcp or A:B/tcp; every call goes to $M/ufw.calls.
+      // $M/ufw-ignore: allow says "Rule added" but keeps nothing.
+      file(join(UFW_DIR, "ufw"), [
+        "#!/bin/bash",
+        'echo "$*" >>"$M/ufw.calls"',
+        'case "$1" in',
+        "status)",
+        '  [ "$(cat "$M/ufw-status")" = active ] || { echo "Status: inactive"; exit 0; }',
+        "  printf 'Status: active\\n\\nTo                         Action      From\\n--                         ------      ----\\n'",
+        "  while read -r r; do printf '%-26s ALLOW       Anywhere\\n' \"$r\"; done <\"$M/ufw-rules\" ;;",
+        "allow)",
+        '  [ -f "$M/ufw-ignore" ] || grep -qxF "$2" "$M/ufw-rules" || echo "$2" >>"$M/ufw-rules"',
+        '  echo "Rule added"; echo "Rule added (v6)" ;;',
+        '*) echo "fake ufw: unexpected: $*" >&2; exit 1 ;;',
+        "esac",
+      ]);
+      // nft over $M/chain; `list ruleset` adds ufw's ip filter table, built
+      // from $M/ufw-rules, while ufw is active. $M/split: `list chain`
+      // stops for 0.5 s after the per-IP limit rule, as a writer still
+      // writing would. $M/kill-pipe: `list chain` dies of SIGPIPE.
+      file(join(NFT_DIR, "nft"), [
+        "#!/bin/bash",
+        'f="$M/chain"',
+        'case "$*" in',
+        '"list ruleset")',
+        '  cat "$f"',
+        '  if [ "$(cat "$M/ufw-status" 2>/dev/null)" = active ]; then',
+        "    printf 'table ip filter {\\n\\tchain INPUT {\\n\\t\\ttype filter hook input priority filter; policy drop;\\n\\t\\tcounter packets 0 bytes 0 jump ufw-user-input\\n\\t}\\n\\tchain ufw-user-input {\\n'",
+        "    while read -r r; do r=\"${r%/tcp}\"; printf '\\t\\tmeta l4proto tcp tcp dport %s counter packets 0 bytes 0 accept\\n' \"${r/:/-}\"; done <\"$M/ufw-rules\"",
+        "    printf '\\t}\\n}\\n'",
+        "  fi ;;",
+        '"-a list chain inet rotifer input")',
+        '  [ -f "$M/kill-pipe" ] && kill -PIPE $$',
+        '  if [ -f "$M/split" ]; then',
+        "    n=$(grep -n p2p_conn_drops \"$f\" | cut -d: -f1)",
+        '    printf "%s\\n" "$(head -n "$n" "$f")"; sleep 0.5; printf "%s\\n" "$(tail -n +"$((n + 1))" "$f")"',
+        '  else cat "$f"; fi ;;',
+        '"delete rule inet rotifer input handle "*) h="${!#}"; grep -v " # handle $h\\$" "$f" >"$f.new"; mv "$f.new" "$f" ;;',
+        '"-f -") while IFS= read -r line; do',
+        '  [[ "$line" =~ ^insert\\ rule\\ inet\\ rotifer\\ input\\ position\\ ([0-9]+)\\ (.*)$ ]] || { echo "fake nft: cannot parse: $line" >&2; exit 1; }',
+        '  h="${BASH_REMATCH[1]}" rule="${BASH_REMATCH[2]}"',
+        '  grep -q " # handle $h\\$" "$f" || { echo "Error: Could not process rule: No such file or directory" >&2; exit 1; }',
+        "  awk -v h=\" # handle $h\" -v r=\"\\t\\t$rule # handle 100\" 'substr($0, length($0) - length(h) + 1) == h { print r } { print }' \"$f\" >\"$f.new\"; mv \"$f.new\" \"$f\"",
+        "done ;;",
+        '*) echo "fake nft: unexpected: $*" >&2; exit 1 ;;',
+        "esac",
+      ]);
+    });
+
+    type Machine = { ufw?: "active" | "inactive"; rules?: string[]; flags?: string[] };
+    /** cloudRun's two machines on the stand-in ssh, ufw and nft. */
+    function standIn(tag: string, boot: Machine, worker: Machine) {
+      const c = cloudRun(tag);
+      const m = (ip: string) => join(c.log, `m-${ip}`);
+      for (const [ip, s] of [["198.51.100.1", boot], ["198.51.100.2", worker]] as const) {
+        mkdirSync(m(ip), { recursive: true });
+        if (s.ufw) {
+          writeFileSync(join(m(ip), "ufw-status"), s.ufw);
+          writeFileSync(join(m(ip), "ufw-rules"), (s.rules ?? []).map((r) => `${r}\n`).join(""));
+        }
+        for (const f of s.flags ?? []) writeFileSync(join(m(ip), f), "");
+      }
+      writeFileSync(join(m("198.51.100.1"), "chain"), CHAIN);
+      const read = (ip: string, f: string) => (existsSync(join(m(ip), f)) ? lines(join(m(ip), f)) : []);
+      return { ...c, env: { ...c.env, PATH: `${MBIN}:${process.env.PATH}` }, read };
+    }
+    const SSH_ONLY: Machine = { ufw: "active", rules: ["22/tcp"] };
+
+    it("with ufw on and only SSH allowed, install lets the bootstrap port through ufw, and the firewall check passes", () => {
+      const c = standIn("ufw-open", { ...SSH_ONLY }, { ...SSH_ONLY });
+      const r = sh("loadtest.sh", install(c.dir), c.env);
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain("install: t1-b1: ufw lets 19000/tcp in");
+      expect(r.out).toContain("install: done on every machine");
+      // Only that port: ufw stays on, SSH stays, nothing else is asked of ufw.
+      expect(c.read("198.51.100.1", "ufw-rules")).toEqual(["22/tcp", "19000/tcp"]);
+      expect(c.read("198.51.100.1", "ufw.calls").filter((x) => x !== "status")).toEqual(["allow 19000/tcp"]);
+      expect(c.read("198.51.100.1", "ufw-status")).toEqual(["active"]);
+      // The allow rule went in too, before the per-IP limits.
+      const chain = c.read("198.51.100.1", "chain");
+      const at = (re: RegExp) => chain.findIndex((l) => re.test(l));
+      expect(at(/rotifer-loadtest-workers/)).toBeGreaterThan(0);
+      expect(at(/rotifer-loadtest-workers/)).toBeLessThan(at(/p2p_conn_drops/));
+    });
+
+    it("a worker gets the range its nodes listen in, PORT_FROM..PORT_TO, and nothing else", () => {
+      const c = standIn("ufw-worker", { ...SSH_ONLY }, { ...SSH_ONLY });
+      const r = sh("loadtest.sh", install(c.dir), c.env);
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain("install: t1-w1: ufw lets 19000:19200/tcp in");
+      expect(c.read("198.51.100.2", "ufw-rules")).toEqual(["22/tcp", "19000:19200/tcp"]);
+      expect(c.read("198.51.100.2", "ufw.calls").filter((x) => x !== "status")).toEqual(["allow 19000:19200/tcp"]);
+    });
+
+    it("where ufw is missing or inactive, install asks nothing of it", () => {
+      const c = standIn("ufw-off", {}, { ufw: "inactive", rules: [] });
+      const r = sh("loadtest.sh", install(c.dir), c.env);
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain("install: t1-b1: ufw not present, nothing to open");
+      expect(r.out).toContain("install: t1-w1: ufw not active, nothing to open");
+      expect(c.read("198.51.100.2", "ufw.calls")).toEqual(["status"]);
+      expect(readFileSync(join(c.log, "m-198.51.100.2", "ufw-rules"), "utf-8"), "no rule added").toBe("");
+    });
+
+    it("a ufw that does not keep the rule stops install, with the machine's own words", () => {
+      const c = standIn("ufw-ignore", { ...SSH_ONLY, flags: ["ufw-ignore"] }, { ...SSH_ONLY });
+      const r = sh("loadtest.sh", install(c.dir), c.env);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("could not let 19000/tcp through ufw on t1-b1: exit 1");
+      expect(r.err).toContain("what t1-b1 wrote to stderr:\n    ufw status shows no ALLOW for 19000/tcp after ufw allow");
+      expect(r.out).not.toContain("install: done on every machine");
+    });
+
+    it("a failed allow rule shows its exit status and what the machine wrote to stderr", () => {
+      // The plain fake ssh: the allow rule's script exits 1, writing "failed here".
+      const c = cloudRun("allow-err");
+      const r = sh("loadtest.sh", install(c.dir), { ...c.env, FAKE_FAIL_ON: "insert rule inet rotifer input" });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("could not let the workers past the per-IP limits on t1-b1: exit 1\n  what t1-b1 wrote to stderr:\n    failed here");
+    });
+
+    it("an allow rule whose nft dies of SIGPIPE says so, with the line and the command", () => {
+      const c = standIn("allow-sigpipe", { flags: ["kill-pipe"] }, {});
+      const r = sh("loadtest.sh", install(c.dir), c.env);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("could not let the workers past the per-IP limits on t1-b1: exit 141: a command was killed by SIGPIPE");
+      expect(r.err).toMatch(/allow rule, line \d+: h="\$\(list \| awk [^\n]*\(exit 141\)/);
+    });
+
+    it("the allow rule goes in when nft is still writing after awk has the line it needs (b3-0h)", () => {
+      const c = standIn("allow-split", { flags: ["split"] }, {});
+      const r = sh("loadtest.sh", install(c.dir), c.env);
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain("install: t1-b1 lets 1 worker(s) past its per-IP limits on port 19000");
+      expect(c.read("198.51.100.1", "chain").some((l) => l.includes("rotifer-loadtest-workers"))).toBe(true);
     });
   });
 

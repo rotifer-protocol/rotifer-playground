@@ -42,7 +42,10 @@ Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
       local: use the CLI at PATH. cloud: first waits until every machine
       answers SSH (up to 10 minutes); workers get Node (pinned SHA-256) and
       @rotifer/playground@V; bootstrap machines get deploy/p2p-server at
-      commit SHA, as the official nodes run it, listening on --bootstrap-port.
+      commit SHA, as the official nodes run it, listening on --bootstrap-port;
+      then each lets this run's workers past its per-IP connection limits
+      on that port (a rule before them), so the run measures the network,
+      not those limits.
 
   start   --run-dir DIR --nodes-per-machine N --first-port P --batch-size K --batch-pause S
           [--connect-seconds T]
@@ -287,6 +290,8 @@ cmd_install() {
 	require_int bootstrap-quota-bytes 1 1000000000000000
 	[[ "${BOOTSTRAP_PORT:-}" =~ ^[0-9]+$ ]] ||
 		die "$RUN_DIR/run.env has no BOOTSTRAP_PORT: this run was set up by an older loadtest.sh. Run down, then up again with --bootstrap-port"
+	# Before installing anything: every worker's address, for allow_workers.
+	worker_ips
 	printf 'CLI=/usr/local/bin/rotifer\n' >>"$RUN_DIR/run.env"
 	local node_version node_sha host_b64
 	node_version="$(sed -n 1p "$HERE/../p2p-server/node-version")"
@@ -322,7 +327,63 @@ grep -qx \"ROTIFER_P2P_PORT=$BOOTSTRAP_PORT\" /etc/rotifer/p2p.env
 		log "installing $name ($role)"
 		on "$name" "$ip" "$script" || die "install failed on $name"
 	done < <(machines)
+	allow_workers
 	printf 'install: done on every machine\n'
+}
+
+# The comment that marks the rule allow_workers adds.
+ALLOW_COMMENT=rotifer-loadtest-workers
+
+# allow_workers: on every cloud bootstrap machine, let this run's workers
+# past deploy/p2p-server's per-IP limits on the bootstrap port. b3-0f
+# (12-06): ten nodes behind one worker IP open new connections faster than
+# 30 a minute with a burst of 20, so the limit dropped every SYN (395
+# packets, 0 connections). The rule goes just before the first per-IP
+# limit rule and is checked there. deploy/p2p-server itself is unchanged.
+# rotifer-quota load rebuilds the table without it (a firewall restart, a
+# reboot, a new billing period): run install again then.
+allow_workers() {
+	local name id ip role
+	worker_ips
+	while IFS=$'\t' read -r name id ip role _; do
+		on "$name" "$ip" "$(allow_workers_script "$WORKER_IPS")" ||
+			die "could not let the workers past the per-IP limits on $name"
+		printf 'install: %s lets %d worker(s) past its per-IP limits on port %s\n' "$name" "$WORKER_COUNT" "$BOOTSTRAP_PORT"
+	done < <(machines bootstrap)
+}
+
+# worker_ips: WORKER_IPS="IP, IP, ..." and WORKER_COUNT from machines.tsv;
+# stops when a worker has no IPv4 address. Not for $(...): die must stop
+# the script, not a subshell.
+worker_ips() {
+	local name id ip role
+	WORKER_IPS="" WORKER_COUNT=0
+	while IFS=$'\t' read -r name id ip role _; do
+		[[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] ||
+			die "worker $name has no IPv4 address in machines.tsv ('$ip'): cannot let it past the bootstrap machines' per-IP limits"
+		WORKER_IPS+="${WORKER_IPS:+, }$ip"
+		WORKER_COUNT=$((WORKER_COUNT + 1))
+	done < <(machines worker)
+	((WORKER_COUNT)) || die "the run has no worker machine to let past the bootstrap machines' per-IP limits"
+}
+
+# allow_workers_script "IP, IP, ...": run as root on a bootstrap machine.
+allow_workers_script() {
+	cat <<EOF
+set -euo pipefail
+list() { nft -a list chain inet rotifer input; }
+# One from an earlier install goes first.
+for h in \$(list | awk '/comment "$ALLOW_COMMENT"/ { print \$NF }'); do
+	nft delete rule inet rotifer input handle "\$h"
+done
+h="\$(list | awk '/p2p_conn_drops/ { print \$NF; exit }')"
+[ -n "\$h" ] || { echo "no per-IP limit rule (p2p_conn_drops) in table inet rotifer, chain input" >&2; exit 1; }
+nft -f - <<NFT
+insert rule inet rotifer input position \$h ip saddr { $1 } tcp dport $BOOTSTRAP_PORT counter accept comment "$ALLOW_COMMENT"
+NFT
+list | awk '/comment "$ALLOW_COMMENT"/ && !a { a = NR } /p2p_(conn|rate)_drops/ && !l { l = NR } END { exit !(a && l && a < l) }' ||
+	{ echo "the workers' allow rule is not before the per-IP limit rules" >&2; exit 1; }
+EOF
 }
 
 # The bootstrap addresses, one per line.
@@ -505,6 +566,7 @@ echo; echo "## listening TCP sockets"; ss -ltn 2>&1
 echo; echo "## TCP connections on port ${BOOTSTRAP_PORT:-0}, by state"; ss -tan "( sport = :${BOOTSTRAP_PORT:-0} )" 2>&1 | awk 'NR > 1 { print \$1 }' | sort | uniq -c
 echo; echo "## established on port ${BOOTSTRAP_PORT:-0}"; ss -tn state established "( sport = :${BOOTSTRAP_PORT:-0} )" 2>&1
 echo; echo "## nftables counters (table inet rotifer): p2p_*_drops are the per-IP limits"; nft list counters table inet rotifer 2>&1
+echo; echo "## the workers' allow rule (before the per-IP limits; install adds it)"; nft list chain inet rotifer input 2>&1 | grep -F '$ALLOW_COMMENT' || echo "(none: the workers meet the per-IP limits)"
 echo; echo "## nftables input chain"; nft list chain inet rotifer input 2>&1
 echo; echo "## nftables output chain"; nft list chain inet rotifer output 2>&1
 echo; echo "## node log (journalctl -u rotifer-p2p, last 300 lines)"; journalctl -u rotifer-p2p -n 300 --no-pager 2>&1

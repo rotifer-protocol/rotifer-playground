@@ -115,6 +115,21 @@ SHA-256, `../p2p-server/node-version`) and `@rotifer/playground@<version>`;
 bootstrap machines get `deploy/p2p-server` at `--deploy-commit`, the way the
 official nodes run. The run never dials the official public nodes.
 
+**The bootstrap machines let the run's workers past their per-IP limits.**
+`deploy/p2p-server` limits each source IP on the P2P port to 20 connections
+at once and 30 new ones a minute (burst 20). A worker's ten nodes share one
+IP, and on b3-0f (12-06) that limit dropped 395 of their SYNs: no node
+connected. So, after installing, `install` adds one rule to each bootstrap
+machine's `table inet rotifer` input chain, just before those limits:
+accept the run's worker IPs on the bootstrap port (comment
+`rotifer-loadtest-workers`, with a counter). **The per-IP limits are not
+part of what a load test measures.** `deploy/p2p-server` itself is
+unchanged. `install` stops before installing anything if a worker has no
+IPv4 address, and fails if a bootstrap machine does not take the rule.
+Anything that reloads the firewall (`rotifer-quota load`: a restart, a
+reboot, a new billing period) removes the rule; run `install` again.
+`fetch` shows it, with its counter, in `bootstrap.txt`.
+
 **Stopping the bill.** `down` deletes every machine the provider lists under
 the run's label or tag, deletes the firewall, then counts what is still
 billed and exits 1 unless that is 0. `count` prints that number at any time.
@@ -166,7 +181,7 @@ every machine, the cloud bootstrap machines included:
 | Machine | `diag/` holds |
 |---|---|
 | every one running `node-host.sh` | `machine.txt` (TCP probe of each bootstrap address, the TCP states towards it, the listening sockets), and per node `node-N.daemon.log` (last 2 MB), `node-N.start.log`, `node-N.status.json` (peer ID, connections, limits, denials, roles, announced addresses, NAT; no token) |
-| cloud bootstrap (`deploy/p2p-server`) | `bootstrap.txt`: `rotifer-node-status`, the three services, listening sockets, TCP states on the bootstrap port, the nftables counters (`p2p_*_drops` are the per-IP limits) and rules, the last 300 lines of the node's journal |
+| cloud bootstrap (`deploy/p2p-server`) | `bootstrap.txt`: `rotifer-node-status`, the three services, the workers' allow rule and its counter, listening sockets, TCP states on the bootstrap port, the nftables counters (`p2p_*_drops` are the per-IP limits) and rules, the last 300 lines of the node's journal |
 
 The node-side checks are `node-host.sh connected`, `probe` and `diag`.
 

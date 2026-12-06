@@ -214,6 +214,8 @@ describe("cloud runs past up (fake ssh)", () => {
         "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/ssh.args\"",
         'cat >"$FAKE_LOG/ssh.$n.stdin"',
         'if (( n <= ${FAKE_SSH_FAIL:-0} )); then echo "Connection closed by UNKNOWN port 65535" >&2; exit 255; fi',
+        // A script that contains FAKE_FAIL_ON fails, as a remote command would.
+        'if [ -n "${FAKE_FAIL_ON:-}" ] && grep -qF "$FAKE_FAIL_ON" "$FAKE_LOG/ssh.$n.stdin"; then echo "failed here" >&2; exit 1; fi',
         // The bootstrap diag script also runs rotifer-node-status: only the address lookup is answered.
         'if grep -q "rotifer-node-status | sed" "$FAKE_LOG/ssh.$n.stdin"; then echo "/ip4/198.51.100.1/tcp/${FAKE_BOOT_PORT:-19000}/p2p/12D3KooWFake"; fi',
         // node-host.sh connected / probe on a worker, as FAKE_CONNECTED ("C T") and FAKE_PROBE (a TCP state) say.
@@ -303,6 +305,147 @@ describe("cloud runs past up (fake ssh)", () => {
     expect(boot).toContain('grep -qx "ROTIFER_P2P_PORT=19000" /etc/rotifer/p2p.env');
   });
 
+  // b3-0f (12-06): the bootstrap machine's per-IP limit (30 new connections
+  // a minute, burst 20) dropped 395 SYNs from the one worker IP its ten
+  // nodes share; 0 connections. install now lets the run's workers past it.
+  describe("install lets the run's workers past the bootstrap machines' per-IP limits (T-252 b3-0f)", () => {
+    const NFT_BIN = join(ROOT, "fake-nft-bin");
+    // The input chain as `nft -a list chain inet rotifer input` printed it on
+    // b3-0f-b1 (results/b3-0f-b1/diag/bootstrap.txt), with handles.
+    const CHAIN = [
+      "table inet rotifer { # handle 1",
+      "\tchain input { # handle 2",
+      "\t\ttype filter hook input priority filter; policy drop;",
+      '\t\tiif "lo" accept # handle 10',
+      "\t\tct state invalid drop # handle 11",
+      "\t\tct state established,related accept # handle 12",
+      "\t\tip protocol icmp accept # handle 13",
+      "\t\tmeta l4proto ipv6-icmp accept # handle 14",
+      "\t\ttcp dport 22 accept # handle 15",
+      '\t\ttcp dport 19000 ct state new add @p2p_conn { ip saddr ct count over 20 } update @p2p_dropped { ip saddr } counter name "p2p_conn_drops" drop # handle 16',
+      '\t\ttcp dport 19000 ct state new update @p2p_rate { ip saddr limit rate over 30/minute burst 20 packets } update @p2p_dropped { ip saddr } counter name "p2p_rate_drops" drop # handle 17',
+      "\t\tmeta nfproto ipv4 tcp dport 19000 accept # handle 18",
+      "\t}",
+      "}",
+      "",
+    ].join("\n");
+    const WORKERS = ["198.51.100.2", "198.51.100.4", "198.51.100.5"];
+
+    beforeAll(() => {
+      mkdirSync(NFT_BIN, { recursive: true });
+      // nft over one chain kept in $NFT_CHAIN: list it, delete a rule by
+      // handle, insert a rule before a handle (`insert ... position H`).
+      writeFileSync(
+        join(NFT_BIN, "nft"),
+        [
+          "#!/bin/bash",
+          'f="$NFT_CHAIN"',
+          'case "$*" in',
+          '"-a list chain inet rotifer input") cat "$f" ;;',
+          '"delete rule inet rotifer input handle "*) h="${!#}"; grep -v " # handle $h\\$" "$f" >"$f.new"; mv "$f.new" "$f" ;;',
+          '"-f -") while IFS= read -r line; do',
+          '  [[ "$line" =~ ^insert\\ rule\\ inet\\ rotifer\\ input\\ position\\ ([0-9]+)\\ (.*)$ ]] || { echo "fake nft: cannot parse: $line" >&2; exit 1; }',
+          '  h="${BASH_REMATCH[1]}" rule="${BASH_REMATCH[2]}"',
+          '  grep -q " # handle $h\\$" "$f" || { echo "Error: Could not process rule: No such file or directory" >&2; exit 1; }',
+          '  n=$(( $(cat "$f.next" 2>/dev/null || echo 100) + 1 )); echo "$n" >"$f.next"',
+          '  awk -v h=" # handle $h" -v r="\t\t$rule # handle $n" \'substr($0, length($0) - length(h) + 1) == h { print r } { print }\' "$f" >"$f.new"; mv "$f.new" "$f"',
+          "done ;;",
+          '*) echo "fake nft: unexpected: $*" >&2; exit 1 ;;',
+          "esac",
+          "",
+        ].join("\n"),
+      );
+      chmodSync(join(NFT_BIN, "nft"), 0o755);
+    });
+
+    /** A run with two bootstrap machines and three workers. */
+    function bigRun(tag: string, workerIp = WORKERS[0]) {
+      const c = cloudRun(tag);
+      writeFileSync(
+        join(c.dir, "machines.tsv"),
+        "name\tid\tip\trole\tregion\n" +
+          "t1-b1\tid-b1\t198.51.100.1\tbootstrap\tfra\n" +
+          `t1-w1\tid-w1\t${workerIp}\tworker\tams\n` +
+          "t1-b2\tid-b2\t198.51.100.3\tbootstrap\tfra\n" +
+          `t1-w2\tid-w2\t${WORKERS[1]}\tworker\tams\n` +
+          `t1-w3\tid-w3\t${WORKERS[2]}\tworker\tams\n`,
+      );
+      return c;
+    }
+    /** Runs an allow script on a chain like b3-0f-b1's; the chain after it. */
+    function onChain(script: string, chainFile: string, chain = CHAIN) {
+      if (!existsSync(chainFile)) writeFileSync(chainFile, chain);
+      const r = spawnSync("bash", ["-c", script], {
+        env: { ...process.env, PATH: `${NFT_BIN}:${process.env.PATH}`, NFT_CHAIN: chainFile },
+        encoding: "utf-8",
+      });
+      return { code: r.status, err: r.stderr, rules: readFileSync(chainFile, "utf-8").trim().split("\n") };
+    }
+
+    it("each bootstrap machine gets one rule accepting every worker on the bootstrap port, before the per-IP limits", () => {
+      const { dir, log, env } = bigRun("allow");
+      const r = sh("loadtest.sh", install(dir), env);
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain("install: t1-b1 lets 3 worker(s) past its per-IP limits on port 19000");
+      expect(r.out).toContain("install: t1-b2 lets 3 worker(s) past its per-IP limits on port 19000");
+      const args = lines(join(log, "ssh.args"));
+      const all = scripts(log);
+      const allows = all.map((s, i) => ({ s, to: args[i] })).filter((x) => x.s.includes("insert rule inet rotifer input"));
+      expect(allows.map((x) => x.to.match(/root@([0-9.]+)/)?.[1])).toEqual(["198.51.100.1", "198.51.100.3"]);
+      // After the deploy package's install, which rebuilds the table.
+      const lastInstall = all.map((s) => s.includes("./install.sh")).lastIndexOf(true);
+      expect(all.indexOf(allows[0].s)).toBeGreaterThan(lastInstall);
+      const { code, err, rules } = onChain(allows[0].s, join(dir, "chain"));
+      expect(code, err).toBe(0);
+      const at = (re: RegExp) => rules.findIndex((l) => re.test(l));
+      const allow = at(/rotifer-loadtest-workers/);
+      expect(allow, "the allow rule is in the chain").toBeGreaterThan(0);
+      expect(allow).toBeLessThan(at(/p2p_conn_drops/));
+      expect(allow).toBeLessThan(at(/p2p_rate_drops/));
+      expect(allow, "after SSH and the invalid-state drop").toBeGreaterThan(at(/tcp dport 22 accept/));
+      for (const ip of WORKERS) expect(rules[allow]).toContain(ip);
+      expect(rules[allow]).not.toContain("198.51.100.1");
+      expect(rules[allow]).toMatch(/ip saddr \{ [^}]+ \} tcp dport 19000 counter accept comment "rotifer-loadtest-workers"/);
+    });
+
+    it("install again replaces the rule instead of adding a second", () => {
+      const { dir, log, env } = bigRun("allow-twice");
+      expect(sh("loadtest.sh", install(dir), env).code).toBe(0);
+      const allow = scripts(log).find((s) => s.includes("insert rule inet rotifer input"))!;
+      const chain = join(dir, "chain");
+      expect(onChain(allow, chain).code).toBe(0);
+      const again = onChain(allow, chain);
+      expect(again.code, again.err).toBe(0);
+      expect(again.rules.filter((l) => l.includes("rotifer-loadtest-workers"))).toHaveLength(1);
+    });
+
+    it("the rule fails, and says so, on a chain without the per-IP limit rules", () => {
+      const { dir, log, env } = bigRun("allow-nolimit");
+      expect(sh("loadtest.sh", install(dir), env).code).toBe(0);
+      const allow = scripts(log).find((s) => s.includes("insert rule inet rotifer input"))!;
+      const plain = CHAIN.split("\n").filter((l) => !l.includes("p2p_")).join("\n");
+      const r = onChain(allow, join(dir, "chain"), plain);
+      expect(r.code).not.toBe(0);
+      expect(r.err).toContain("no per-IP limit rule (p2p_conn_drops)");
+    });
+
+    it("install stops before installing anything when a worker has no IPv4 address", () => {
+      const { dir, log, env } = bigRun("allow-noip", "");
+      const r = sh("loadtest.sh", install(dir), env);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("worker t1-w1 has no IPv4 address in machines.tsv");
+      expect(scripts(log).some((s) => s.includes("apt-get")), "nothing installed").toBe(false);
+    });
+
+    it("install fails, naming the machine, when a bootstrap machine refuses the rule", () => {
+      const { dir, env } = bigRun("allow-fail");
+      const r = sh("loadtest.sh", install(dir), { ...env, FAKE_FAIL_ON: "insert rule inet rotifer input" });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("could not let the workers past the per-IP limits on t1-b1");
+      expect(r.out).not.toContain("install: done on every machine");
+    });
+  });
+
   it("start refuses a bootstrap address or worker ports outside the firewall's range (fix 1)", () => {
     const a = cloudRun("start-boot", "CLI=/usr/local/bin/rotifer\n");
     const boot = sh("loadtest.sh", start(a.dir, "19100"), { ...a.env, FAKE_BOOT_PORT: "9878" });
@@ -383,7 +526,7 @@ describe("cloud runs past up (fake ssh)", () => {
     const boot = all.find((x) => x.includes("bootstrap.txt"));
     expect(boot, "a diag script on the bootstrap machine").toBeDefined();
     for (const what of ["rotifer-node-status", "nft list counters table inet rotifer", "nft list chain inet rotifer input",
-      "ss -ltn", "sport = :19000", "journalctl -u rotifer-p2p"]) {
+      "ss -ltn", "sport = :19000", "journalctl -u rotifer-p2p", "grep -F 'rotifer-loadtest-workers'"]) {
       expect(boot, what).toContain(what);
     }
     const worker = all.find((x) => /node-host\.sh" +'diag'/.test(x));

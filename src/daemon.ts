@@ -2,9 +2,9 @@
  * The background P2P daemon's own entry, spawned by `rotifer network start`.
  *
  * It loads only what the daemon runs on, not the CLI (commander, every
- * command, the update check): on a measured idle node that was about 8 MB of
- * resident memory (T-252 ③, .agent-team/drafts/T-252-memory-report.md). Same
- * arguments as the hidden `network __daemon` command, which stays for
+ * command, the update check): dirty memory about 31 → 17 MB on an idle node
+ * (macOS; measurements in the description of rotifer-playground PR #659).
+ * Same arguments as the hidden `network __daemon` command, which stays for
  * anything that still calls it.
  */
 import { parseDaemonArgv } from "./utils/daemon-argv.js";

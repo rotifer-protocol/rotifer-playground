@@ -134,27 +134,44 @@ describe("parseDaemonArgv", () => {
 });
 
 describe("what the lean entry loads", () => {
-  /** Every file under src/ that `file` reaches through static imports, and every package it names. */
-  function reach(entry: string): { files: Set<string>; packages: Set<string> } {
+  /**
+   * Every file under src/ that `file` reaches, and every package it names:
+   * through `import … from`, bare `import "…"` (side effects only),
+   * `export … from`, and `require("…")` / `import("…")` with a literal name.
+   * A `require(` or `import(` whose argument is not a literal can load
+   * anything, so it is listed in `opaque` (with its argument when that is a
+   * plain name) for the test to check against the known ones.
+   */
+  function reach(entry: string): { files: Set<string>; packages: Set<string>; opaque: string[] } {
     const files = new Set<string>();
     const packages = new Set<string>();
+    const opaque: string[] = [];
+    const add = (file: string, spec: string): void => {
+      if (spec.startsWith(".")) walk(resolve(dirname(file), spec.replace(/\.js$/, ".ts")));
+      else packages.add(spec);
+    };
     const walk = (file: string): void => {
       if (files.has(file)) return;
       files.add(file);
       const text = readFileSync(file, "utf-8");
-      for (const m of text.matchAll(/^\s*(?:import|export)\s+(type\s+)?[^;]*?from\s+"([^"]+)"/gms)) {
+      for (const m of text.matchAll(/^\s*(?:import|export)\s+(type\s+)?(?:[^;"']*?from\s+)?["']([^"']+)["']/gms)) {
         if (m[1]) continue; // `import type` is erased from the build
-        const spec = m[2];
-        if (spec.startsWith(".")) walk(resolve(dirname(file), spec.replace(/\.js$/, ".ts")));
-        else packages.add(spec);
+        add(file, m[2]);
+      }
+      for (const m of text.matchAll(/\b(?:require|import)\s*\(\s*(?:["']([^"']+)["']\s*\)|[\w.]+\s*\))?/g)) {
+        if (m[1] === undefined) opaque.push(`${file.slice(SRC.length + 1)}: ${m[0]}`);
+        else add(file, m[1]);
       }
     };
     walk(entry);
-    return { files, packages };
+    return { files, packages, opaque };
   }
 
   it("reaches no command, no CLI entry and no package beyond Node's own", () => {
-    const { files, packages } = reach(join(SRC, "daemon.ts"));
+    const { files, packages, opaque } = reach(join(SRC, "daemon.ts"));
+    // The only loads by a computed name: binding.ts loading the native
+    // addon, which the daemon runs on (platform package, then a local file).
+    expect(opaque).toEqual(["utils/binding.ts: require(pkgName)", "utils/binding.ts: require(candidate)"]);
     const rel = [...files].map((f) => f.slice(SRC.length + 1)).sort();
     expect(rel).toContain("utils/p2p-daemon.ts");
     expect(rel.filter((f) => f.startsWith("commands/") || f === "index.ts")).toEqual([]);

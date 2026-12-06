@@ -3,8 +3,9 @@
  * spawned process and `parseDaemonArgv` reads it back in `src/daemon.ts`.
  *
  * Kept free of runtime imports so the lean daemon entry can load it without
- * commander or the rest of the CLI (T-252 ③: loading the whole CLI graph cost
- * the daemon about 8 MB of its resident memory).
+ * commander or the rest of the CLI (T-252 ③: loading the whole CLI graph took
+ * the idle daemon's dirty memory from about 17 to 31 MB on macOS; see
+ * rotifer-playground PR #659).
  */
 import { parseArgs } from "node:util";
 import type { P2pNodeOptions } from "./binding.js";

@@ -1097,8 +1097,9 @@ describe("cloud runs past up (fake ssh)", () => {
       const c = eightWorkers("run-dead");
       const r = await runAsync(runArgs(c.dir, 40, 1, 1), { ...c.env, FAKE_FAIL_ON: "'collect'" });
       // Every call run made has finished by the time it exits: none starts,
-      // or writes clocks.jsonl, afterwards (macOS CI, 12-07: call 113 had
-      // not read its script yet when run had exited).
+      // or writes clocks.jsonl, afterwards. (Linux CI, 12-07: ssh.113.stdin
+      // was missing because two fake ssh calls took the same number under
+      // a mkdir lock, not because a call outlived run; see the fake's lock.)
       const atExit = snapshot(c);
       await new Promise((res) => setTimeout(res, 2000));
       expect(snapshot(c), "ssh calls and clocks.jsonl 2 s after run exited").toBe(atExit);

@@ -830,8 +830,7 @@ collect_round() {
 		collect_machine "$name" "$ip" "$dir" &
 		pids+=("$!")
 	done < <(machines)
-	# Each machine by its pid: a bare `wait` returned while some machines
-	# were still collecting (macOS CI, 12-07).
+	# Every machine of the round, each by its pid.
 	for pid in "${pids[@]}"; do wait "$pid" || true; done
 	failed="$(find "$dir" -name '*.failed' | wc -l | tr -d ' ')"
 	rm -rf "$dir"

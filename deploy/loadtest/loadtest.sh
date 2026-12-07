@@ -69,6 +69,11 @@ Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
       Publish A announcements, one every S seconds from a random node, look
       each one up from a node on another machine, and collect every node
       every C seconds; keep collecting X seconds after the last one.
+      Collection runs beside publishing, all machines at once. Refuses to
+      start when the run would end later than 15 minutes before the
+      machines' deadline (up's --ttl-minutes), so fetch still has time;
+      stops when publishing falls behind to that point, or when collect
+      fails on every machine 3 rounds in a row.
 
   fetch   --run-dir DIR
       Copy every machine's results into DIR/results/<machine>/, with a
@@ -812,21 +817,56 @@ host_cmd() {
 }
 
 # One collection round: every node of every machine (bootstrap ones too
-# locally), plus each machine's clock against this one.
+# locally), plus each machine's clock against this one. The machines are
+# collected in parallel: one after another, each ssh call about 1.7 s
+# through the run's proxy, 8 workers took 43 s a round (b3-1b, 12-07).
+# Prints "FAILED MACHINES": on how many machines collect failed.
 collect_round() {
-	local name id ip role t0 t1 remote
+	local name id ip role dir n=0 failed
+	dir="$(mktemp -d "$RUN_DIR/.round.XXXXXX")"
 	while IFS=$'\t' read -r name id ip role _; do
 		if [[ "$PROVIDER" != local && "$role" == bootstrap ]]; then continue; fi
-		host_cmd "$name" "$ip" collect || log "collect failed on $name"
-		t0="$(now_ms)"
-		remote="$(on "$name" "$ip" "\"\$MACHINE_HOME/$REMOTE_ROOT/node-host.sh\" clock" || true)"
-		t1="$(now_ms)"
-		if [[ "$remote" =~ ^[0-9]{13}$ ]]; then
-			jq -nc --arg m "$name" --argjson t0 "$t0" --argjson t1 "$t1" --argjson r "$remote" \
-				'{machine: $m, localBeforeMs: $t0, localAfterMs: $t1, remoteMs: $r, offsetMs: ($r - (($t0 + $t1) / 2))}' \
-				>>"$RUN_DIR/clocks.jsonl"
-		fi
+		n=$((n + 1))
+		collect_machine "$name" "$ip" "$dir" &
 	done < <(machines)
+	wait
+	failed="$(find "$dir" -name '*.failed' | wc -l | tr -d ' ')"
+	rm -rf "$dir"
+	printf '%s %s\n' "$failed" "$n"
+}
+
+# collect_machine NAME IP DIR: collect on one machine, then its clock (a
+# separate short call, so the offset's uncertainty stays small); marks
+# DIR/NAME.failed when collect failed. One line per clock is appended to
+# clocks.jsonl, short enough that parallel appends do not interleave.
+collect_machine() {
+	local name="$1" ip="$2" t0 t1 remote
+	host_cmd "$name" "$ip" collect || {
+		log "collect failed on $name"
+		: >"$3/$name.failed"
+	}
+	t0="$(now_ms)"
+	remote="$(on "$name" "$ip" "\"\$MACHINE_HOME/$REMOTE_ROOT/node-host.sh\" clock" || true)"
+	t1="$(now_ms)"
+	if [[ "$remote" =~ ^[0-9]{13}$ ]]; then
+		jq -nc --arg m "$name" --argjson t0 "$t0" --argjson t1 "$t1" --argjson r "$remote" \
+			'{machine: $m, localBeforeMs: $t0, localAfterMs: $t1, remoteMs: $r, offsetMs: ($r - (($t0 + $t1) / 2))}' \
+			>>"$RUN_DIR/clocks.jsonl"
+	fi
+}
+
+# round_result FILE: count a finished background round (FILE holds what
+# collect_round printed); stop run when collect failed on every machine
+# RUN_MAX_DEAD_ROUNDS rounds in a row: the machines are gone (b3-1b: after
+# they powered off at the deadline, 20 minutes of failures went by).
+round_result() {
+	local failed n
+	read -r failed n <"$1" 2>/dev/null || return 0
+	[[ "$failed" =~ ^[0-9]+$ && "$n" =~ ^[0-9]+$ ]] || return 0
+	if ((n > 0 && failed == n)); then dead_rounds=$((dead_rounds + 1)); else dead_rounds=0; fi
+	if ((dead_rounds >= RUN_MAX_DEAD_ROUNDS)); then
+		die "collect failed on all $n machines $dead_rounds rounds in a row: they cannot be reached (powered off at the deadline? the network?). Stopped after $k of $FLAG_announcements announcements. Diagnostics: fetch; then run down"
+	fi
 }
 
 cmd_run() {
@@ -847,11 +887,42 @@ cmd_run() {
 		nodes="$(on "$name" "$ip" "awk 'END { print NR - 1 }' \"\$MACHINE_HOME/$REMOTE_ROOT/nodes.tsv\"")"
 	fi
 	[[ "$nodes" =~ ^[0-9]+$ ]] && ((nodes > 0)) || die "no started nodes on the workers (run start first)"
+	# The machines power off and the watchdog deletes them at DEADLINE_MS
+	# (up's --ttl-minutes); fetch needs time before that. A run that cannot
+	# end in time is refused, and one that falls behind stops publishing
+	# there (b3-1b: 231 of 360 published, then the deadline, nothing
+	# fetched). The 15-minute margin is an estimate, not a measurement.
+	local margin_ms=$((${LOADTEST_FETCH_MARGIN_SECONDS:-900} * 1000)) stop_ms=0 margin_text
+	if ((${LOADTEST_FETCH_MARGIN_SECONDS:-900} % 60 == 0)); then
+		margin_text="$((${LOADTEST_FETCH_MARGIN_SECONDS:-900} / 60)) min"
+	else margin_text="${LOADTEST_FETCH_MARGIN_SECONDS:-900} s"; fi
+	if [[ "${DEADLINE_MS:-}" =~ ^[0-9]+$ ]]; then
+		stop_ms=$((DEADLINE_MS - margin_ms))
+		local planned_end=$(($(now_ms) + (FLAG_announcements - 1) * FLAG_interval_seconds * 1000 + FLAG_settle_seconds * 1000))
+		((planned_end <= stop_ms)) ||
+			die "$FLAG_announcements announcements $FLAG_interval_seconds s apart and $FLAG_settle_seconds s to settle would end after the machines' deadline less $margin_text for fetch ($((stop_ms > $(now_ms) ? (stop_ms - $(now_ms)) / 1000 : 0)) s from now). Nothing was published: publish fewer, or up a new run with a longer --ttl-minutes"
+	fi
+	RUN_MAX_DEAD_ROUNDS="${LOADTEST_RUN_MAX_DEAD_ROUNDS:-3}"
+	local dead_rounds=0 round_pid="" round_out="$RUN_DIR/.round.out"
+	# Collection runs in the background, so a slow round never holds back
+	# an announcement; a round still running when the next is due is
+	# skipped. Killed if run stops early.
+	trap '[[ -n "$round_pid" ]] && kill "$round_pid" 2>/dev/null; true' EXIT
 	next_pub="$(now_ms)"
 	next_col="$next_pub"
 	end_ms=0
 	while :; do
 		now="$(now_ms)"
+		if [[ -n "$round_pid" ]] && ! kill -0 "$round_pid" 2>/dev/null; then
+			wait "$round_pid" 2>/dev/null || true
+			round_pid=""
+			round_result "$round_out"
+		fi
+		if ((stop_ms > 0 && now >= stop_ms && end_ms == 0)); then
+			[[ -z "$round_pid" ]] || wait "$round_pid" 2>/dev/null || true
+			round_pid=""
+			die "stopped publishing at the machines' deadline less $margin_text for fetch, after $k of $FLAG_announcements announcements (publishing fell behind). fetch now, then run down"
+		fi
 		if ((k < FLAG_announcements && now >= next_pub)); then
 			k=$((k + 1))
 			w="${workers[$((RANDOM % ${#workers[@]}))]}"
@@ -879,15 +950,26 @@ cmd_run() {
 			if ((k == FLAG_announcements)); then end_ms=$(($(now_ms) + FLAG_settle_seconds * 1000)); fi
 		fi
 		if ((now >= next_col)); then
-			collect_round
+			if [[ -z "$round_pid" ]]; then
+				collect_round >"$round_out" &
+				round_pid=$!
+			fi
 			next_col=$((now + FLAG_collect_seconds * 1000))
 		fi
 		if ((end_ms > 0 && $(now_ms) >= end_ms)); then
-			collect_round
+			if [[ -n "$round_pid" ]]; then
+				wait "$round_pid" 2>/dev/null || true
+				round_pid=""
+				round_result "$round_out"
+			fi
+			collect_round >"$round_out"
+			round_result "$round_out"
 			break
 		fi
 		sleep 0.5
 	done
+	trap - EXIT
+	rm -f "$round_out"
 	printf 'run: %s announcement(s) published, collection ended\n' "$k"
 }
 

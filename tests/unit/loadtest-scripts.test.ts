@@ -269,9 +269,14 @@ describe("cloud runs past up (fake ssh)", () => {
       join(BIN, "ssh"),
       [
         "#!/bin/bash",
+        // Calls can run in parallel (run's collection, T-252 b3-1b): the counter and ssh.args under a lock.
+        'until mkdir "$FAKE_LOG/lock" 2>/dev/null; do sleep 0.01; done',
         'n=$(( $(cat "$FAKE_LOG/n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$FAKE_LOG/n"',
         "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/ssh.args\"",
+        'rmdir "$FAKE_LOG/lock"',
         'cat >"$FAKE_LOG/ssh.$n.stdin"',
+        // FAKE_SSH_DELAY: seconds every call takes, as through the run's proxy (b3-1b: 1.7 s median).
+        'if [ -n "${FAKE_SSH_DELAY:-}" ]; then sleep "$FAKE_SSH_DELAY"; fi',
         'if (( n <= ${FAKE_SSH_FAIL:-0} )); then echo "Connection closed by UNKNOWN port 65535" >&2; exit 255; fi',
         // firewall_check reads the ruleset: FAKE_RULESET (a file), else rotifer's table alone.
         'if grep -q "^# loadtest firewall check" "$FAKE_LOG/ssh.$n.stdin"; then cat "${FAKE_RULESET:-$(dirname "$0")/ruleset-default}"; fi',
@@ -993,6 +998,95 @@ describe("cloud runs past up (fake ssh)", () => {
       expect(scripts(c.log).some((x) => x.includes("nft list counters table inet rotifer"))).toBe(true);
     });
   }
+
+  describe("run with many workers keeps its schedule and stops before the machines' deadline (T-252 b3-1b)", () => {
+    // b3-1b (12-07): 8 workers, each ssh call about 1.7 s through the run's
+    // proxy. run collected every machine one after another (collect, then
+    // clock: 16 calls, 43 s a round) and published at most one announcement
+    // a round, so 10 s became 43 s; at 13:33 the machines shut down at their
+    // 180-minute deadline with 231 of 360 published, before any fetch.
+    const runAsync = (args: string[], env: Record<string, string>) =>
+      new Promise<{ code: number; out: string; err: string; secs: number }>((resolve) => {
+        const t0 = Date.now();
+        const child = spawn("bash", [join(DIR, "loadtest.sh"), ...args], { env: { ...process.env, LOADTEST_TOKEN_FILE: "", ...env } });
+        let out = "";
+        let err = "";
+        child.stdout.on("data", (d) => (out += d));
+        child.stderr.on("data", (d) => (err += d));
+        const timer = setTimeout(() => child.kill("SIGKILL"), 90_000);
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          resolve({ code: code ?? -1, out, err, secs: (Date.now() - t0) / 1000 });
+        });
+      });
+    /** cloudRun with 8 workers instead of 1. */
+    function eightWorkers(tag: string, extraEnv = "") {
+      const c = cloudRun(tag, extraEnv);
+      let tsv = "name\tid\tip\trole\tregion\nt1-b1\tid-b1\t198.51.100.1\tbootstrap\tfra\n";
+      for (let i = 1; i <= 8; i++) tsv += `t1-w${i}\tid-w${i}\t198.51.100.${i + 1}\tworker\tams\n`;
+      writeFileSync(join(c.dir, "machines.tsv"), tsv);
+      return c;
+    }
+    const runArgs = (dir: string, announcements: number, interval: number, collect: number) => [
+      "run", "--run-dir", dir, "--announcements", String(announcements), "--interval-seconds", String(interval),
+      "--collect-seconds", String(collect), "--settle-seconds", "0",
+    ];
+    const count = (log: string, what: RegExp) => scripts(log).filter((x) => what.test(x)).length;
+
+    it("8 workers whose ssh calls take 0.5 s each: announcements keep the interval, every machine is collected", async () => {
+      const c = eightWorkers("run-many");
+      // As in b3-1b, an announcement's three calls (announce, its id,
+      // search) fit in the interval; a round of all machines does not.
+      const r = await runAsync(runArgs(c.dir, 4, 4, 2), { ...c.env, FAKE_SSH_DELAY: "0.5" });
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain("run: 4 announcement(s) published");
+      // 4 announcements 4 s apart, plus a last round: about 18 s here. One
+      // machine after another, a round is 16 calls of 0.5 s and more, and
+      // each announcement waits for one: over 90 s.
+      expect(r.secs, "the run's length").toBeLessThan(45);
+      expect(count(c.log, /'announce'/)).toBe(4);
+      // The machines of a round are collected at once: 8 collects in a row,
+      // never collect-clock-collect one machine after another.
+      const kinds = scripts(c.log).map((x) => (/'collect'/.test(x) ? "C" : /node-host\.sh" clock/.test(x) ? "K" : "-")).join("");
+      expect(kinds, "calls in order: C collect, K clock").toContain("CCCCCCCC");
+      for (let i = 1; i <= 8; i++) {
+        expect(count(c.log, new RegExp(`'collect' .*--machine 't1-w${i}'`)), `t1-w${i} collected`).toBeGreaterThanOrEqual(2);
+      }
+      expect(r.err).not.toContain("collect failed");
+    }, 90_000);
+
+    it("collect failing on every machine 3 rounds in a row stops run with an error, not a silent run to the deadline", async () => {
+      const c = eightWorkers("run-dead");
+      const r = await runAsync(runArgs(c.dir, 40, 1, 1), { ...c.env, FAKE_FAIL_ON: "'collect'" });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("collect failed on all 8 machines 3 rounds in a row");
+      expect(r.err).toContain("run down");
+      expect(r.secs, "stopped early, not after 40 announcements").toBeLessThan(25);
+      expect(count(c.log, /'announce'/)).toBeLessThan(40);
+    }, 90_000);
+
+    it("refuses, before publishing anything, a run that would end inside the fetch margin before the deadline", async () => {
+      const deadline = Date.now() + 10 * 60_000;
+      const c = eightWorkers("run-late", `DEADLINE_MS=${deadline}\n`);
+      // 120 announcements 10 s apart: 20 minutes, past a deadline 10 minutes away.
+      const r = await runAsync(runArgs(c.dir, 120, 10, 10), { ...c.env });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("would end after the machines' deadline less 15 min for fetch");
+      expect(count(c.log, /'announce'/)).toBe(0);
+    }, 90_000);
+
+    it("stops publishing once the fetch margin before the deadline is reached, and says so", async () => {
+      // Fits when it starts (9 s of announcements, 12 s left before the
+      // margin), but every call takes 1 s, so publishing falls behind.
+      const c = eightWorkers("run-margin", `DEADLINE_MS=${Date.now() + 13_000}\n`);
+      const r = await runAsync(runArgs(c.dir, 10, 1, 5), { ...c.env, FAKE_SSH_DELAY: "1", LOADTEST_FETCH_MARGIN_SECONDS: "1" });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("stopped publishing at the machines' deadline less 1 s for fetch");
+      expect(r.err).toContain("fetch now");
+      expect(count(c.log, /'announce'/)).toBeLessThan(10);
+      expect(r.secs).toBeLessThan(30);
+    }, 90_000);
+  });
 
   describe("start lists the cloud firewall's rules when no node connects (T-252 b3-1a)", () => {
     // b3-1a (12-07): one worker of eight never connected, TCP to the

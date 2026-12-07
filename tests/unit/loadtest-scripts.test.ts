@@ -993,6 +993,74 @@ describe("cloud runs past up (fake ssh)", () => {
       expect(scripts(c.log).some((x) => x.includes("nft list counters table inet rotifer"))).toBe(true);
     });
   }
+
+  describe("start lists the cloud firewall's rules when no node connects (T-252 b3-1a)", () => {
+    // b3-1a (12-07): one worker of eight never connected, TCP to the
+    // bootstrap port unanswered, while nftables and ufw on the bootstrap
+    // machine let it in. What the provider's firewall held could no longer
+    // be read: the machines and the group were deleted.
+    const startAsync = (args: string[], env: Record<string, string>) =>
+      new Promise<{ code: number; err: string }>((resolve) => {
+        const child = spawn("bash", [join(DIR, "loadtest.sh"), ...args], { env: { ...process.env, LOADTEST_TOKEN_FILE: "", ...env } });
+        let err = "";
+        child.stderr.on("data", (d) => (err += d));
+        child.stdout.resume();
+        const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          resolve({ code: code ?? -1, err });
+        });
+      });
+    const G = "cc7ffaaf-bba2-408d-ae16-0287e88473e3";
+    const rule = (id: number, subnet: string, port: string) => ({
+      id, type: "v4", ip_type: "v4", action: "accept", protocol: "tcp", port, subnet, subnet_size: 32, source: "", notes: "",
+    });
+
+    it("names the machine whose address no rule lets in, under the rules the provider lists now", async () => {
+      const server = createServer((req, res) => {
+        const u = new URL(req.url ?? "/", "http://x");
+        const meta = (n: number) => ({ total: n, links: { next: "", prev: "" } });
+        res.writeHead(200, { "content-type": "application/json" });
+        if (u.pathname === "/firewalls") {
+          res.end(JSON.stringify({ firewall_groups: [{ id: G, description: "rotifer-loadtest-t1" }], meta: meta(1) }));
+        } else if (u.pathname === `/firewalls/${G}/rules`) {
+          // The worker t1-w1 (198.51.100.2) has no rule.
+          const rules = [rule(1, "198.51.100.1", "19000:19200"), rule(2, "203.0.113.7", "22")];
+          res.end(JSON.stringify({ firewall_rules: rules, meta: meta(rules.length) }));
+        } else res.end("{}");
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+      try {
+        const keyFile = join(ROOT, "vultr-diag-key");
+        writeFileSync(keyFile, "dummy-not-a-real-one\n");
+        chmodSync(keyFile, 0o600);
+        const c = cloudRun("connect-none-fw", "CLI=/usr/local/bin/rotifer\n");
+        const r = await startAsync([...start(c.dir, "19100"), "--connect-seconds", "1"], {
+          ...c.env, FAKE_CONNECTED: "0 10", FAKE_PROBE: "no-answer", LOADTEST_CONNECT_POLL_SECONDS: "0.2",
+          LOADTEST_TOKEN_FILE: keyFile, VULTR_API: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        });
+        expect(r.code).toBe(1);
+        expect(r.err).toContain("no node connected within 1 s on: t1-w1");
+        expect(r.err).toContain("Cloud firewall rules now (2):\n    198.51.100.1/32 tcp 19000:19200\n    203.0.113.7/32 tcp 22");
+        expect(r.err).toContain("No cloud firewall rule lets t1-w1 (198.51.100.2) in on 19000:19200");
+        expect(r.err).not.toContain("t1-b1 (198.51.100.1) in on");
+        expect(r.err).toContain("run down");
+      } finally {
+        await new Promise<void>((r) => server.close(() => r()));
+      }
+    });
+
+    it("says so when the provider cannot be asked, and still fails with the probe's answer", async () => {
+      const c = cloudRun("connect-none-fw-unknown", "CLI=/usr/local/bin/rotifer\n");
+      const r = await startAsync([...start(c.dir, "19100"), "--connect-seconds", "1"], {
+        ...c.env, FAKE_CONNECTED: "0 10", FAKE_PROBE: "no-answer", LOADTEST_CONNECT_POLL_SECONDS: "0.2",
+      });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("The cloud firewall rules could not be listed: ");
+      expect(r.err).toContain("TCP from t1-w1 to 198.51.100.1:19000 gets no answer in 5 s");
+      expect(r.err).toContain("run down");
+    });
+  });
 });
 
 describe("node-host.sh connected, probe and diag (T-252 b3-0e)", () => {
@@ -1447,6 +1515,163 @@ describe("vultr: list, retries and create on the real answer's shape", () => {
   });
 });
 
+
+describe("vultr: up checks every firewall rule it added (T-252 b3-1a)", () => {
+  // b3-1a (12-07): a rule POST got no answer, the list showed no such rule,
+  // the POST was sent again and answered; up went on. One worker's nodes
+  // then never reached the bootstrap machine. These tests take the group's
+  // list after adding as the truth, not the answers to the POSTs.
+  interface Rule {
+    id: number; type: string; ip_type: string; action: string; protocol: string; port: string;
+    subnet: string; subnet_size: number; source: string; notes: string;
+  }
+  const G = "cc7ffaaf-bba2-408d-ae16-0287e88473e3";
+  let groups: Array<{ id: string; description: string; date_created: string }> = [];
+  let rules: Rule[] = [];
+  /** Per subnet, what its next rule POSTs do: "drop" (no answer, nothing made), "lose" (answered 201, not kept). */
+  let plan: Record<string, Array<"drop" | "lose">> = {};
+  let failRuleLists = 0;
+  let calls: string[] = [];
+  let server: Server;
+  let api = "";
+
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (d) => (raw += d));
+      req.on("end", () => {
+        const u = new URL(req.url ?? "/", "http://x");
+        const m = req.method ?? "GET";
+        calls.push(`${m} ${u.pathname}`);
+        const send = (code: number, body: unknown) => {
+          res.writeHead(code, { "content-type": "application/json" });
+          res.end(JSON.stringify(body));
+        };
+        const meta = (n: number) => ({ total: n, links: { next: "", prev: "" } });
+        if (m === "POST" && u.pathname === "/firewalls") {
+          const g = { id: G, description: JSON.parse(raw).description, date_created: "2026-12-07T01:17:30+00:00" };
+          groups.push(g);
+          send(201, { firewall_group: g });
+        } else if (m === "GET" && u.pathname === "/firewalls") {
+          send(200, { firewall_groups: groups, meta: meta(groups.length) });
+        } else if (m === "POST" && u.pathname === `/firewalls/${G}/rules`) {
+          const b = JSON.parse(raw);
+          const step = plan[b.subnet]?.shift();
+          if (step === "drop") {
+            req.socket.destroy();
+            return;
+          }
+          const r: Rule = {
+            id: rules.length + 1, type: b.ip_type, ip_type: b.ip_type, action: "accept", protocol: b.protocol,
+            port: b.port, subnet: b.subnet, subnet_size: b.subnet_size, source: "", notes: "",
+          };
+          if (step !== "lose") rules.push(r);
+          send(201, { firewall_rule: r });
+        } else if (m === "GET" && u.pathname === `/firewalls/${G}/rules`) {
+          if (failRuleLists > 0) {
+            failRuleLists--;
+            send(500, { error: "Internal error", status: 500 });
+          } else send(200, { firewall_rules: rules, meta: meta(rules.length) });
+        } else if (m === "GET" && u.pathname === "/instances") {
+          send(200, { instances: [], meta: meta(0) });
+        } else send(404, { error: "not in this fake", status: 404 });
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    api = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+  afterAll(() => new Promise<void>((r) => server.close(() => r())));
+
+  function reset() {
+    groups = [];
+    rules = [];
+    plan = {};
+    failRuleLists = 0;
+    calls = [];
+  }
+  /** provider_firewall alone, for a bootstrap machine and two workers, sourced the way loadtest.sh sources a provider. */
+  function firewall() {
+    const harness = join(ROOT, "vultr-firewall.sh");
+    writeFileSync(
+      harness,
+      [
+        "set -uo pipefail",
+        `PROVIDERS_DIR=${JSON.stringify(join(DIR, "providers"))}`,
+        "log() { printf 'loadtest.sh: %s\\n' \"$*\" >&2; }",
+        "die() { log \"$@\"; exit 1; }",
+        "RUN_ID=t1 IMAGE=2284 SSH_KEY_REF=k TTL_MINUTES=30",
+        'source "$PROVIDERS_DIR/vultr.sh"',
+        "provider_firewall t1 19000 19200 203.0.113.7 198.51.100.1 198.51.100.2 198.51.100.3",
+        "",
+      ].join("\n"),
+    );
+    const keyFile = join(ROOT, "vultr-fw-key");
+    writeFileSync(keyFile, "dummy-not-a-real-one\n");
+    chmodSync(keyFile, 0o600);
+    return new Promise<{ code: number; err: string }>((resolve) => {
+      const child = spawn("bash", [harness], {
+        env: { ...process.env, LOADTEST_TOKEN_FILE: keyFile, VULTR_API: api, LOADTEST_API_RETRY_SECONDS: "0.05" },
+      });
+      let err = "";
+      child.stderr.on("data", (d) => (err += d));
+      child.stdout.resume();
+      const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        resolve({ code: code ?? -1, err });
+      });
+    });
+  }
+  const keys = () => rules.map((r) => `${r.subnet}/${r.subnet_size} ${r.protocol} ${r.port}`).sort();
+  const ALL = [
+    "198.51.100.1/32 tcp 19000:19200", "198.51.100.2/32 tcp 19000:19200", "198.51.100.3/32 tcp 19000:19200",
+    "203.0.113.7/32 tcp 22",
+  ];
+  const rulePosts = () => calls.filter((c) => c === `POST /firewalls/${G}/rules`).length;
+
+  it("a rule POST that got no answer and made nothing is posted again (so before b3-1a too)", async () => {
+    reset();
+    plan = { "198.51.100.2": ["drop"] };
+    const r = await firewall();
+    expect(r.code, r.err).toBe(0);
+    expect(keys()).toEqual(ALL);
+    expect(r.err).toContain("no answer, and nothing was created; trying again (2 of 4)");
+    expect(r.err).not.toContain("lacks");
+  });
+
+  it("a rule whose POST got no answer and whose second POST was answered but not kept is added again (b3-1a)", async () => {
+    reset();
+    plan = { "198.51.100.2": ["drop", "lose"] };
+    const r = await firewall();
+    expect(r.code, r.err).toBe(0);
+    expect(keys(), "every machine's rule and SSH, once each").toEqual(ALL);
+    expect(r.err).toContain("vultr: the firewall group lacks 1 rule just added: 198.51.100.2/32 tcp 19000:19200; adding it again");
+    expect(rulePosts(), "4 rules, the dropped POST, the one added again").toBe(6);
+    // Checked, then attached: the run's instances are listed only after the rules hold.
+    expect(calls.lastIndexOf(`GET /firewalls/${G}/rules`)).toBeLessThan(calls.indexOf("GET /instances"));
+  });
+
+  it("a rule still missing after adding it again stops up, naming it, before the group is attached to any machine", async () => {
+    reset();
+    plan = { "198.51.100.3": ["lose", "lose"] };
+    const r = await firewall();
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain("vultr: the firewall group still lacks 1 rule after adding it again: 198.51.100.3/32 tcp 19000:19200");
+    expect(r.err).toContain("The group lists 3 rules: 198.51.100.1/32 tcp 19000:19200, 198.51.100.2/32 tcp 19000:19200, 203.0.113.7/32 tcp 22");
+    expect(r.err).toContain("run down");
+    expect(calls).not.toContain("GET /instances");
+    expect(calls.some((c) => c.startsWith("PATCH "))).toBe(false);
+  });
+
+  it("rules that cannot be listed after adding them stop up: an unchecked group is never taken as complete", async () => {
+    reset();
+    failRuleLists = 1000;
+    const r = await firewall();
+    expect(r.code).not.toBe(0);
+    expect(r.err).toContain("the rules just added cannot be checked");
+    expect(calls).not.toContain("GET /instances");
+  });
+});
 
 describe("node-host.sh collect: memory (T-252 ①)", () => {
   const servers: Server[] = [];

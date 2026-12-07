@@ -271,20 +271,15 @@ describe("cloud runs past up (fake ssh)", () => {
         "#!/bin/bash",
         // The wall clock in ms (perl: BSD date has no %N).
         'tm() { perl -MTime::HiRes=time -e \'printf "%d", time*1000\'; }',
-        // DIAG (temporary, T-252 #665): FAKE_TRACE logs each call's pid, parents, times, signals.
-        'if [ -n "${FAKE_TRACE:-}" ]; then trap \'echo "G ${n:-?} $$ TERM $(tm)" >>"$FAKE_LOG/trace"; exit 143\' TERM; trap \'echo "G ${n:-?} $$ HUP $(tm)" >>"$FAKE_LOG/trace"; exit 129\' HUP; trap \'echo "G ${n:-?} $$ INT $(tm)" >>"$FAKE_LOG/trace"; exit 130\' INT; trap \'echo "X ${n:-?} $$ $? $(tm)" >>"$FAKE_LOG/trace"\' EXIT; echo "B ? $$ $PPID $(tm)" >>"$FAKE_LOG/trace"; fi',
         // Calls can run in parallel (run's collection, T-252 b3-1b): the counter and ssh.args under a lock.
         // The lock is a file bash itself creates exclusively (set -C); `mkdir` as a lock let two calls in at
         // once on the Linux runners (uutils coreutils), so both took the same number.
         'lock() { until (set -C; : >"$FAKE_LOG/lock") 2>/dev/null; do sleep 0.01; done; }',
         'lock',
         'n=$(( $(cat "$FAKE_LOG/n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$FAKE_LOG/n"',
-        'if [ -n "${FAKE_TRACE:-}" ]; then echo "R $n $$ now=[$(cat "$FAKE_LOG/n" 2>&1)] args=$(wc -l <"$FAKE_LOG/ssh.args" 2>/dev/null | tr -d " ") lock=$(test -e "$FAKE_LOG/lock" && echo held || echo GONE) $(tm)" >>"$FAKE_LOG/trace"; fi',
         "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/ssh.args\"",
         'rm -f "$FAKE_LOG/lock"',
-        'if [ -n "${FAKE_TRACE:-}" ]; then p2=$(ps -o ppid= -p $PPID | tr -d " "); p3=$(ps -o ppid= -p "$p2" | tr -d " "); echo "S $n $$ $PPID $p2 $p3 $(tm)" >>"$FAKE_LOG/trace"; fi',
         'cat >"$FAKE_LOG/ssh.$n.stdin"',
-        'if [ -n "${FAKE_TRACE:-}" ]; then echo "I $n $$ $(tm)" >>"$FAKE_LOG/trace"; fi',
         // FAKE_TIMES: each call's start and end (ms) in ssh.N.time, to see which calls overlapped.
         'if [ -n "${FAKE_TIMES:-}" ]; then t_start=$(tm); trap \'echo "$t_start $(tm)" >"$FAKE_LOG/ssh.$n.time"\' EXIT; fi',
         // FAKE_SSH_DELAY: seconds every call takes, as through the run's proxy (b3-1b: 1.7 s median).
@@ -1113,75 +1108,6 @@ describe("cloud runs past up (fake ssh)", () => {
       expect(r.secs, "stopped early, not after 40 announcements").toBeLessThan(25);
       expect(count(c.log, /'announce'/)).toBeLessThan(40);
     }, 90_000);
-
-    // DIAG (temporary, T-252 #665): which ssh call outlives run when collect fails everywhere?
-    it("DIAG T-252: trace the dead-rounds run 16 times (fails on purpose, prints the trace)", async () => {
-      const bv = spawnSync("bash", ["-c", "echo $BASH_VERSION"], { encoding: "utf-8" }).stdout.trim();
-      const race = (how: string) =>
-        spawnSync(
-          "bash",
-          [
-            "-c",
-            `d=$(mktemp -d); twice=0; for i in $(seq 1 200); do rm -rf "$d/l"; for j in $(seq 1 12); do ( ${how} ) & done >"$d/ok.$i"; wait; ` +
-              `[ "$(grep -c ok "$d/ok.$i")" -gt 1 ] && twice=$((twice + 1)); done; echo $twice; rm -rf "$d"`,
-          ],
-          { encoding: "utf-8" },
-        ).stdout.trim();
-      const mk = spawnSync("bash", ["-c", "mkdir --version 2>&1 | head -1"], { encoding: "utf-8" }).stdout.trim();
-      const report: string[] = [
-        `bash ${bv} on ${process.platform}; mkdir: ${mk}`,
-        `of 200 tries, 12 at once: mkdir let more than one in ${race('mkdir "$d/l" 2>/dev/null && echo ok')} times; set -C file ${race('set -C; : >"$d/l" 2>/dev/null && echo ok')} times`,
-      ];
-      for (let i = 1; i <= 16; i++) {
-        const c = eightWorkers(`diag-${i}`);
-        const t0 = Date.now();
-        const res = await new Promise<{ code: number; pid: number; exitAt: number; closeAt: number; err: string }>((resolve) => {
-          const child = spawn("bash", [join(DIR, "loadtest.sh"), ...runArgs(c.dir, 40, 1, 1)], {
-            env: { ...process.env, LOADTEST_TOKEN_FILE: "", ...c.env, FAKE_FAIL_ON: "'collect'", FAKE_TRACE: "1" },
-          });
-          let err = "";
-          let exitAt = 0;
-          child.stderr.on("data", (d) => (err += d));
-          child.stdout.on("data", () => {});
-          child.on("exit", () => (exitAt = Date.now()));
-          child.on("close", (code) => resolve({ code: code ?? -1, pid: child.pid ?? 0, exitAt, closeAt: Date.now(), err }));
-        });
-        await new Promise((r) => setTimeout(r, 3000));
-        const trace = existsSync(join(c.log, "trace")) ? readFileSync(join(c.log, "trace"), "utf-8").trim().split("\n") : [];
-        const nArgs = existsSync(join(c.log, "ssh.args")) ? lines(join(c.log, "ssh.args")).length : 0;
-        const missing: number[] = [];
-        for (let k = 1; k <= nArgs; k++) if (!existsSync(join(c.log, `ssh.${k}.stdin`))) missing.push(k);
-        const kind = (k: number) => {
-          const f = join(c.log, `ssh.${k}.stdin`);
-          if (!existsSync(f)) return "?";
-          const x = readFileSync(f, "utf-8");
-          return /'collect'/.test(x) ? "C" : /node-host\.sh" clock/.test(x) ? "K" : /'announce'/.test(x) ? "A" : /'search'/.test(x) ? "Q" : /select\(\.gene ==/.test(x) ? "I" : "N";
-        };
-        const starts = trace.filter((l) => l.startsWith("S "));
-        const rounds = new Map<string, number>();
-        for (const l of starts) {
-          const [, n, , , p2, p3] = l.split(" ");
-          if (kind(Number(n)) === "C" && p3 === String(res.pid)) rounds.set(p2, (rounds.get(p2) ?? 0) + 1);
-        }
-        const late = trace.filter((l) => Number(l.split(" ").at(-1)) > res.exitAt);
-        const exited = new Set(trace.filter((l) => l.startsWith("X ")).map((l) => l.split(" ")[2]));
-        const noExit = trace.filter((l) => l.startsWith("B ") && !exited.has(l.split(" ")[2]));
-        const order = Array.from({ length: nArgs }, (_, k) => kind(k + 1)).join("");
-        report.push(
-          `run ${i}: code ${res.code}, main pid ${res.pid}, exit +${res.exitAt - t0} ms, close +${res.closeAt - t0} ms, calls ${nArgs}, missing stdin [${missing}], ` +
-            `rounds (round pid: collects) ${[...rounds].map(([p, n]) => `${p}:${n}`).join(" ")}, dead msg ${res.err.includes("3 rounds in a row")}`,
-          `  order ${order}`,
-          ...late.map((l) => `  after exit: ${l} (+${Number(l.split(" ").at(-1)) - res.exitAt} ms)`),
-          ...noExit.map((l) => `  no exit line: ${l}`),
-          ...trace.filter((l) => l.startsWith("G ")).map((l) => `  signal: ${l}`),
-          ...(missing.length ? trace.filter((l) => /^[RSB] /.test(l)).map((l) => `  t ${l}`) : []),
-          ...res.err.split("\n").filter((l) => l && !/collect failed on t1-w|failed here|rounds in a row/.test(l)).map((l) => `  err: ${l}`),
-        );
-      }
-      writeFileSync(join(ROOT, "diag-t252.txt"), report.join("\n"));
-      // Fails on purpose so CI prints the report; removed with the fix.
-      expect(`DIAG-T252\n${report.join("\n")}\nDIAG-T252-END`).toBe("");
-    }, 400_000);
 
     it("a slow round does not hold back publishing, and the next round waits until it is done", async () => {
       const c = eightWorkers("run-slow");

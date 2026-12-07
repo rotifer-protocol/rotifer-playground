@@ -230,6 +230,29 @@ The node-side checks are `node-host.sh connected`, `probe` and `diag`.
 
 ## How collection works
 
+**Timing.** Every ssh call through the run's proxy took about 1.7 s on
+b3-1b (12-07, median of 1840), whatever the command. `run` used to collect
+the machines one after another (collect, then clock: 2 calls a machine) and
+publish between rounds, so with 8 workers a round took 43 s and an
+announcement went out every 43 s instead of every 10 s. At 13:33 the
+machines shut down at their 180-minute deadline with 231 of 360
+published, and nothing was fetched. Now:
+
+- Collection runs in the background, every machine at once, so a round
+  takes about as long as one machine's two calls. A round still running
+  when the next is due is skipped. Publishing an announcement still takes
+  its own three calls (announce, its gene ID, the search), about 6 s on
+  b3-1b: keep `--interval-seconds` above that.
+- `run` reads the machines' deadline from `up` (`--ttl-minutes`). It
+  refuses to start when the announcements and settle time would end later
+  than 15 minutes before it, and stops publishing (exit 1, "fetch now")
+  when it gets there anyway. The 15 minutes are an estimate of what fetch
+  and down need, not a measurement (`LOADTEST_FETCH_MARGIN_SECONDS`).
+- When collect fails on every machine 3 rounds in a row
+  (`LOADTEST_RUN_MAX_DEAD_ROUNDS`), `run` stops with exit 1: the machines
+  cannot be reached. On b3-1b, after they powered off, `run` went on
+  failing for 20 minutes.
+
 Each node keeps the last 1024 accepted announcements in `/received`
 (`MAX_RECEIVED_MESSAGES`, `crates/rotifer-core/src/p2p/node.rs`); older ones
 are dropped. So `run` samples every node every `--collect-seconds` and keeps

@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.42.0](https://github.com/rotifer-protocol/rotifer-playground/compare/v0.41.1...v0.42.0) (2026-12-07)
+
+
+### Features
+
+* **network:** report P2P memory apart from process memory, and judge RFC §9.1's 50 MB on it (T-252) ([#660](https://github.com/rotifer-protocol/rotifer-playground/issues/660)) ([5171ea3](https://github.com/rotifer-protocol/rotifer-playground/commit/5171ea3b07bd4d7ee88c5e096dc4fa73e092481f))
+
+
+### Bug Fixes
+
+* **deps:** upgrade snow to 0.10.2 and wasmtime to 48.0.11; cross-spawn to 7.1.2 ([#654](https://github.com/rotifer-protocol/rotifer-playground/issues/654)) ([ac51f91](https://github.com/rotifer-protocol/rotifer-playground/commit/ac51f9160527f59dfd5ac799e3dbac0713505a1c))
+* **loadtest:** let the run's ports through ufw at install, and say why a remote step failed (T-252) ([#657](https://github.com/rotifer-protocol/rotifer-playground/issues/657)) ([07a2b3b](https://github.com/rotifer-protocol/rotifer-playground/commit/07a2b3b288c687ce0d9c844e18f2ee4f0514fcc5))
+* **loadtest:** let the run's workers past the bootstrap machines' per-IP limits (T-252) ([#653](https://github.com/rotifer-protocol/rotifer-playground/issues/653)) ([c17baab](https://github.com/rotifer-protocol/rotifer-playground/commit/c17baab08495cbe5a38ace4b722a0de45349b642))
+* **loadtest:** never search from the publishing node, and count such searches apart (T-252) ([#658](https://github.com/rotifer-protocol/rotifer-playground/issues/658)) ([784be07](https://github.com/rotifer-protocol/rotifer-playground/commit/784be072b0cceff653cc93abcca626843e94dfe2))
+* **loadtest:** stop when another firewall drops the bootstrap port, and collect every firewall in diag (T-252) ([#656](https://github.com/rotifer-protocol/rotifer-playground/issues/656)) ([f41769c](https://github.com/rotifer-protocol/rotifer-playground/commit/f41769cefcfc4e3cbd48600594cebe49a83f2eae))
+
+
+### Performance Improvements
+
+* **network:** spawn the daemon from its own lean entry, not the whole CLI (T-252) ([#659](https://github.com/rotifer-protocol/rotifer-playground/issues/659)) ([74aab71](https://github.com/rotifer-protocol/rotifer-playground/commit/74aab71dea94f6b6a21e133db269f4578114f838))
+
 ## [0.41.1](https://github.com/rotifer-protocol/rotifer-playground/compare/v0.41.0...v0.41.1) (2026-11-30)
 
 

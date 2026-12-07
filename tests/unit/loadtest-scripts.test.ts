@@ -274,11 +274,14 @@ describe("cloud runs past up (fake ssh)", () => {
         // DIAG (temporary, T-252 #665): FAKE_TRACE logs each call's pid, parents, times, signals.
         'if [ -n "${FAKE_TRACE:-}" ]; then trap \'echo "G ${n:-?} $$ TERM $(tm)" >>"$FAKE_LOG/trace"; exit 143\' TERM; trap \'echo "G ${n:-?} $$ HUP $(tm)" >>"$FAKE_LOG/trace"; exit 129\' HUP; trap \'echo "G ${n:-?} $$ INT $(tm)" >>"$FAKE_LOG/trace"; exit 130\' INT; trap \'echo "X ${n:-?} $$ $? $(tm)" >>"$FAKE_LOG/trace"\' EXIT; echo "B ? $$ $PPID $(tm)" >>"$FAKE_LOG/trace"; fi',
         // Calls can run in parallel (run's collection, T-252 b3-1b): the counter and ssh.args under a lock.
-        'until mkdir "$FAKE_LOG/lock" 2>/dev/null; do sleep 0.01; done',
+        // The lock is a file bash itself creates exclusively (set -C); `mkdir` as a lock let two calls in at
+        // once on the Linux runners (uutils coreutils), so both took the same number.
+        'lock() { until (set -C; : >"$FAKE_LOG/lock") 2>/dev/null; do sleep 0.01; done; }',
+        'lock',
         'n=$(( $(cat "$FAKE_LOG/n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$FAKE_LOG/n"',
-        'if [ -n "${FAKE_TRACE:-}" ]; then echo "R $n $$ now=[$(cat "$FAKE_LOG/n" 2>&1)] args=$(wc -l <"$FAKE_LOG/ssh.args" 2>/dev/null | tr -d " ") lock=$(test -d "$FAKE_LOG/lock" && echo held || echo GONE) $(tm)" >>"$FAKE_LOG/trace"; fi',
+        'if [ -n "${FAKE_TRACE:-}" ]; then echo "R $n $$ now=[$(cat "$FAKE_LOG/n" 2>&1)] args=$(wc -l <"$FAKE_LOG/ssh.args" 2>/dev/null | tr -d " ") lock=$(test -e "$FAKE_LOG/lock" && echo held || echo GONE) $(tm)" >>"$FAKE_LOG/trace"; fi',
         "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/ssh.args\"",
-        'rmdir "$FAKE_LOG/lock"',
+        'rm -f "$FAKE_LOG/lock"',
         'if [ -n "${FAKE_TRACE:-}" ]; then p2=$(ps -o ppid= -p $PPID | tr -d " "); p3=$(ps -o ppid= -p "$p2" | tr -d " "); echo "S $n $$ $PPID $p2 $p3 $(tm)" >>"$FAKE_LOG/trace"; fi',
         'cat >"$FAKE_LOG/ssh.$n.stdin"',
         'if [ -n "${FAKE_TRACE:-}" ]; then echo "I $n $$ $(tm)" >>"$FAKE_LOG/trace"; fi',
@@ -291,9 +294,9 @@ describe("cloud runs past up (fake ssh)", () => {
         // FAKE_COLLECT_OK_EVERY=K: a machine's collect works only on its K-th, 2K-th, ... call.
         'if [ -n "${FAKE_COLLECT_OK_EVERY:-}" ] && grep -qF "\'collect\'" "$FAKE_LOG/ssh.$n.stdin"; then',
         '  m=$(grep -oE "\'--machine\' \'[^\']+\'|--machine \'[^\']+\'" "$FAKE_LOG/ssh.$n.stdin" | head -1 | tr -cd "a-z0-9-")',
-        '  until mkdir "$FAKE_LOG/lock" 2>/dev/null; do sleep 0.01; done',
+        '  lock',
         '  c=$(( $(cat "$FAKE_LOG/collects.$m" 2>/dev/null || echo 0) + 1 )); echo "$c" >"$FAKE_LOG/collects.$m"',
-        '  rmdir "$FAKE_LOG/lock"',
+        '  rm -f "$FAKE_LOG/lock"',
         '  if (( c % FAKE_COLLECT_OK_EVERY )); then echo "failed here" >&2; exit 1; fi',
         'fi',
         'if (( n <= ${FAKE_SSH_FAIL:-0} )); then echo "Connection closed by UNKNOWN port 65535" >&2; exit 255; fi',
@@ -1114,7 +1117,21 @@ describe("cloud runs past up (fake ssh)", () => {
     // DIAG (temporary, T-252 #665): which ssh call outlives run when collect fails everywhere?
     it("DIAG T-252: trace the dead-rounds run 16 times (fails on purpose, prints the trace)", async () => {
       const bv = spawnSync("bash", ["-c", "echo $BASH_VERSION"], { encoding: "utf-8" }).stdout.trim();
-      const report: string[] = [`bash ${bv} on ${process.platform}`];
+      const race = (how: string) =>
+        spawnSync(
+          "bash",
+          [
+            "-c",
+            `d=$(mktemp -d); twice=0; for i in $(seq 1 200); do rm -rf "$d/l"; for j in $(seq 1 12); do ( ${how} ) & done >"$d/ok.$i"; wait; ` +
+              `[ "$(grep -c ok "$d/ok.$i")" -gt 1 ] && twice=$((twice + 1)); done; echo $twice; rm -rf "$d"`,
+          ],
+          { encoding: "utf-8" },
+        ).stdout.trim();
+      const mk = spawnSync("bash", ["-c", "mkdir --version 2>&1 | head -1"], { encoding: "utf-8" }).stdout.trim();
+      const report: string[] = [
+        `bash ${bv} on ${process.platform}; mkdir: ${mk}`,
+        `of 200 tries, 12 at once: mkdir let more than one in ${race('mkdir "$d/l" 2>/dev/null && echo ok')} times; set -C file ${race('set -C; : >"$d/l" 2>/dev/null && echo ok')} times`,
+      ];
       for (let i = 1; i <= 16; i++) {
         const c = eightWorkers(`diag-${i}`);
         const t0 = Date.now();

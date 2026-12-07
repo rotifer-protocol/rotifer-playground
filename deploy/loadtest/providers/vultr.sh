@@ -117,6 +117,36 @@ vultr_find_rule() { # GROUP SUBNET PORT
 		'map(select(.subnet == $s and .port == $p)) | if length > 0 then {firewall_rule: .[0]} else empty end' <<<"$all"
 }
 
+# vultr_rule_keys GROUP: every rule of the group as "SUBNET/SIZE PROTOCOL
+# PORT" (e.g. 198.51.100.2/32 tcp 19000:19200), one a line, sorted. Fails
+# when the list cannot be read whole.
+vultr_rule_keys() {
+	local all
+	all="$(vultr_all "/firewalls/$1/rules" firewall_rules)" || return 1
+	jq -r '"\(.subnet)/\(.subnet_size) \(.protocol) \(.port)"' <<<"$all" | LC_ALL=C sort || return 1
+}
+
+# vultr_missing GROUP KEY...: the KEYs (as vultr_rule_keys writes them) the
+# group does not list, one a line; nothing when all are there. Fails when
+# the list cannot be read.
+vultr_missing() {
+	local group="$1" have key
+	shift
+	have="$(vultr_rule_keys "$group")" || return 1
+	for key in "$@"; do
+		grep -qxF -- "$key" <<<"$have" || printf '%s\n' "$key"
+	done
+	return 0
+}
+
+# vultr_add_rule GROUP KEY: add the rule KEY ("SUBNET/32 tcp PORT").
+vultr_add_rule() {
+	local subnet="${2%%/*}" port="${2##* }"
+	vultr_post "$VULTR_API/firewalls/$1/rules" "$(jq -nc --arg s "$subnet" --arg p "$port" \
+		'{ip_type: "v4", protocol: "tcp", subnet: $s, subnet_size: 32, port: $p}')" \
+		vultr_find_rule "$1" "$subnet" "$port" >/dev/null
+}
+
 provider_create() {
 	local body resp id ip=0.0.0.0
 	body="$(jq -nc --arg n "$1" --arg r "$2" --arg p "$3" --argjson os "$IMAGE" --arg k "$SSH_KEY_REF" \
@@ -143,14 +173,33 @@ provider_firewall() {
 	resp="$(vultr_post "$VULTR_API/firewalls" "$(jq -nc --arg d "rotifer-loadtest-$run" '{description: $d}')" \
 		vultr_find_group "rotifer-loadtest-$run")" || die "vultr: creating the firewall group failed"
 	group="$(jq -er '.firewall_group.id' <<<"$resp")" || die "vultr: no firewall group id"
-	for ip in "$@"; do
-		vultr_post "$VULTR_API/firewalls/$group/rules" "$(jq -nc --arg s "$ip" --arg p "$from:$to" \
-			'{ip_type: "v4", protocol: "tcp", subnet: $s, subnet_size: 32, port: $p}')" \
-			vultr_find_rule "$group" "$ip" "$from:$to" >/dev/null || die "vultr: adding the firewall rule for $ip failed"
+	local want=() key missing n
+	for ip in "$@"; do want+=("$ip/32 tcp $from:$to"); done
+	want+=("$op/32 tcp 22")
+	for key in "${want[@]}"; do
+		vultr_add_rule "$group" "$key" || die "vultr: adding the firewall rule $key failed"
 	done
-	vultr_post "$VULTR_API/firewalls/$group/rules" "$(jq -nc --arg s "$op" \
-		'{ip_type: "v4", protocol: "tcp", subnet: $s, subnet_size: 32, port: "22"}')" \
-		vultr_find_rule "$group" "$op" 22 >/dev/null || die "vultr: adding the SSH firewall rule failed"
+	# The group's list is the truth, not the answers to the POSTs (b3-1a,
+	# 12-07: a rule POST got no answer and was sent again; one worker's
+	# nodes never reached the bootstrap machine). What it lacks is added
+	# once more; still lacking, up stops before attaching the group.
+	missing="$(vultr_missing "$group" "${want[@]}")" ||
+		die "vultr: listing the firewall group's rules failed, so the rules just added cannot be checked; not going on (the machines are still billed: run down)"
+	if [[ -n "$missing" ]]; then
+		n="$(grep -c . <<<"$missing")"
+		log "vultr: the firewall group lacks $n rule$( ((n == 1)) || echo s) just added: $(paste -sd, - <<<"$missing" | sed 's/,/, /g'); adding $( ((n == 1)) && echo it || echo them) again"
+		while IFS= read -r key; do
+			vultr_add_rule "$group" "$key" || die "vultr: adding the firewall rule $key again failed (the machines are still billed: run down)"
+		done <<<"$missing"
+		missing="$(vultr_missing "$group" "${want[@]}")" ||
+			die "vultr: listing the firewall group's rules failed, so the rules just added cannot be checked; not going on (the machines are still billed: run down)"
+		if [[ -n "$missing" ]]; then
+			local have
+			have="$(vultr_rule_keys "$group" 2>/dev/null)" || have="(the list failed)"
+			n="$(grep -c . <<<"$missing")"
+			die "vultr: the firewall group still lacks $n rule$( ((n == 1)) || echo s) after adding $( ((n == 1)) && echo it || echo them) again: $(paste -sd, - <<<"$missing" | sed 's/,/, /g'). The group lists $(grep -c . <<<"$have") rules: $(paste -sd, - <<<"$have" | sed 's/,/, /g'). Not going on: the machines are still billed, run down"
+		fi
+	fi
 	local listed
 	listed="$(provider_list "$run")" || die "vultr: listing the run's instances failed: the firewall group is not attached"
 	while IFS=$'\t' read -r id _; do
@@ -182,6 +231,20 @@ provider_exists() {
 
 # In a subshell: a failed call returns here, so down still counts what is left.
 provider_delete() { (cloud_api DELETE "$VULTR_API/instances/$1" >/dev/null); }
+
+# provider_firewall_rules RUN_ID: the rules of the run's firewall group as
+# the API lists them now, one "SUBNET/SIZE PROTOCOL PORT" a line. For the
+# diagnostics of a start where nodes did not connect.
+provider_firewall_rules() {
+	local all ids id
+	all="$(vultr_all /firewalls firewall_groups)" || return 1
+	ids="$(jq -r --arg d "rotifer-loadtest-$1" 'select(.description == $d) | .id' <<<"$all")" || return 1
+	[[ -n "$ids" ]] || {
+		log "vultr: no firewall group rotifer-loadtest-$1"
+		return 1
+	}
+	for id in $ids; do vultr_rule_keys "$id" || return 1; done
+}
 
 provider_cleanup() {
 	local all ids id

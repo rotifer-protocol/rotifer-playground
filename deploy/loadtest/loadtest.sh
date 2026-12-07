@@ -35,8 +35,10 @@ Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
       allows (vultr: 49 machines; hetzner: --max-machines), or a bootstrap
       port outside P..Q. Create B bootstrap and W worker machines (spread
       over the regions in turn), then the firewall: ports P..Q only between
-      these machines, SSH only from your IP. Starts a watchdog that runs
-      `down` after M minutes; each cloud machine also powers itself off then.
+      these machines, SSH only from your IP (vultr: then lists the group,
+      adds again any rule it lacks, and stops if one is still missing).
+      Starts a watchdog that runs `down` after M minutes; each cloud machine
+      also powers itself off then.
 
   install --run-dir DIR (--cli PATH | --cli-version V --deploy-commit SHA --bootstrap-quota-bytes N)
       local: use the CLI at PATH. cloud: first waits until every machine
@@ -706,9 +708,36 @@ connect_check() {
 	done
 	[[ -n "$why" ]] || why="
   the TCP probe from the workers did not run (ssh failed?)"
+	why+="$(cloud_firewall_why || true)"
 	fetch_all || log "fetching the diagnostics failed"
 	die "no node connected within $secs s on:$zero (connected of started:$summary).$why
   Diagnostics: $RUN_DIR/results. The machines are still billed: run down."
+}
+
+# cloud_firewall_why: the provider firewall's rules as the provider lists
+# them now, and each machine of the run whose address no rule lets in on
+# PORT_FROM..PORT_TO (b3-1a, 12-07: one worker of eight never connected,
+# its TCP to the bootstrap port unanswered, while nftables and ufw on the
+# bootstrap machine let it in; the group was deleted before anyone could
+# read it). Only for providers that define provider_firewall_rules (vultr).
+cloud_firewall_why() {
+	declare -F provider_firewall_rules >/dev/null || return 0
+	local rules err r name id ip role
+	err="$(mktemp)"
+	if ! rules="$(provider_firewall_rules "$RUN_ID" 2>"$err")"; then
+		printf '\n  The cloud firewall rules could not be listed: %s' "$(tail -n 1 "$err" | sed 's/^loadtest.sh: //')"
+		rm -f "$err"
+		return 0
+	fi
+	rm -f "$err"
+	printf '\n  Cloud firewall rules now (%s):' "$(awk 'NF' <<<"$rules" | wc -l | tr -d ' ')"
+	while IFS= read -r r; do if [[ -n "$r" ]]; then printf '\n    %s' "$r"; fi; done <<<"$rules"
+	while IFS=$'\t' read -r name id ip role _; do
+		grep -qxF -- "$ip/32 tcp $PORT_FROM:$PORT_TO" <<<"$rules" ||
+			printf '\n  No cloud firewall rule lets %s (%s) in on %s:%s: the firewall drops its connections to every other machine of the run, the bootstrap node included' \
+				"$name" "$ip" "$PORT_FROM" "$PORT_TO"
+	done < <(machines)
+	return 0
 }
 
 # diag_all: every machine writes what is needed to tell why nodes did not

@@ -176,6 +176,12 @@ all, waiting 2 s and doubling (`LOADTEST_API_TRIES`,
 `LOADTEST_API_RETRY_SECONDS`). A create is never repeated blind: after a
 lost answer Vultr's list is checked for the machine (or firewall rule)
 first, and if the list cannot be read, `up` stops instead.
+After adding the firewall rules, `up` on Vultr lists the group and checks
+it holds one rule per machine plus SSH; a rule it lacks is added once more,
+and if one is still missing, or the list cannot be read, `up` stops before
+attaching the group, naming the missing rules and what the group lists
+(b3-1a, 12-07: after a rule POST with no answer, one worker of eight never
+reached the bootstrap machine).
 `up` also starts a local watchdog that runs `down` when `--ttl-minutes` is
 over, and every machine powers itself off then. A powered-off machine is
 still billed (Vultr bills it in full), so the watchdog and `down` are what
@@ -203,6 +209,11 @@ every node connects within 2 s.
     port;
   - **gets through**: the network is fine, the nodes' own dial or handshake
     fails.
+
+  On Vultr it also lists the run's firewall group as the API lists it at
+  that moment, and names each machine whose address no rule lets in on
+  `--port-from`..`--port-to`: the firewall drops that machine's connections
+  to every other one. If the API cannot be asked, it says so.
 
 The machines stay up after a failed `start`: run `down`.
 

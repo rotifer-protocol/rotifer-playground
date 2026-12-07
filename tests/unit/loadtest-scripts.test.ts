@@ -269,24 +269,42 @@ describe("cloud runs past up (fake ssh)", () => {
       join(BIN, "ssh"),
       [
         "#!/bin/bash",
-        // DIAG (temporary, T-252 #665): FAKE_TRACE logs each call's pid, parents, times, signals.
+        // The wall clock in ms (perl: BSD date has no %N).
         'tm() { perl -MTime::HiRes=time -e \'printf "%d", time*1000\'; }',
+        // DIAG (temporary, T-252 #665): FAKE_TRACE logs each call's pid, parents, times, signals.
         'if [ -n "${FAKE_TRACE:-}" ]; then trap \'echo "G ${n:-?} $$ TERM $(tm)" >>"$FAKE_LOG/trace"; exit 143\' TERM; trap \'echo "G ${n:-?} $$ HUP $(tm)" >>"$FAKE_LOG/trace"; exit 129\' HUP; trap \'echo "G ${n:-?} $$ INT $(tm)" >>"$FAKE_LOG/trace"; exit 130\' INT; trap \'echo "X ${n:-?} $$ $? $(tm)" >>"$FAKE_LOG/trace"\' EXIT; echo "B ? $$ $PPID $(tm)" >>"$FAKE_LOG/trace"; fi',
         // Calls can run in parallel (run's collection, T-252 b3-1b): the counter and ssh.args under a lock.
         'until mkdir "$FAKE_LOG/lock" 2>/dev/null; do sleep 0.01; done',
         'n=$(( $(cat "$FAKE_LOG/n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$FAKE_LOG/n"',
+        'if [ -n "${FAKE_TRACE:-}" ]; then echo "R $n $$ now=[$(cat "$FAKE_LOG/n" 2>&1)] args=$(wc -l <"$FAKE_LOG/ssh.args" 2>/dev/null | tr -d " ") lock=$(test -d "$FAKE_LOG/lock" && echo held || echo GONE) $(tm)" >>"$FAKE_LOG/trace"; fi',
         "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/ssh.args\"",
         'rmdir "$FAKE_LOG/lock"',
         'if [ -n "${FAKE_TRACE:-}" ]; then p2=$(ps -o ppid= -p $PPID | tr -d " "); p3=$(ps -o ppid= -p "$p2" | tr -d " "); echo "S $n $$ $PPID $p2 $p3 $(tm)" >>"$FAKE_LOG/trace"; fi',
         'cat >"$FAKE_LOG/ssh.$n.stdin"',
         'if [ -n "${FAKE_TRACE:-}" ]; then echo "I $n $$ $(tm)" >>"$FAKE_LOG/trace"; fi',
+        // FAKE_TIMES: each call's start and end (ms) in ssh.N.time, to see which calls overlapped.
+        'if [ -n "${FAKE_TIMES:-}" ]; then t_start=$(tm); trap \'echo "$t_start $(tm)" >"$FAKE_LOG/ssh.$n.time"\' EXIT; fi',
         // FAKE_SSH_DELAY: seconds every call takes, as through the run's proxy (b3-1b: 1.7 s median).
         'if [ -n "${FAKE_SSH_DELAY:-}" ]; then sleep "$FAKE_SSH_DELAY"; fi',
+        // FAKE_COLLECT_SECONDS: seconds a collect call takes (other calls are not slowed).
+        'if [ -n "${FAKE_COLLECT_SECONDS:-}" ] && grep -qF "\'collect\'" "$FAKE_LOG/ssh.$n.stdin"; then sleep "$FAKE_COLLECT_SECONDS"; fi',
+        // FAKE_COLLECT_OK_EVERY=K: a machine's collect works only on its K-th, 2K-th, ... call.
+        'if [ -n "${FAKE_COLLECT_OK_EVERY:-}" ] && grep -qF "\'collect\'" "$FAKE_LOG/ssh.$n.stdin"; then',
+        '  m=$(grep -oE "\'--machine\' \'[^\']+\'|--machine \'[^\']+\'" "$FAKE_LOG/ssh.$n.stdin" | head -1 | tr -cd "a-z0-9-")',
+        '  until mkdir "$FAKE_LOG/lock" 2>/dev/null; do sleep 0.01; done',
+        '  c=$(( $(cat "$FAKE_LOG/collects.$m" 2>/dev/null || echo 0) + 1 )); echo "$c" >"$FAKE_LOG/collects.$m"',
+        '  rmdir "$FAKE_LOG/lock"',
+        '  if (( c % FAKE_COLLECT_OK_EVERY )); then echo "failed here" >&2; exit 1; fi',
+        'fi',
         'if (( n <= ${FAKE_SSH_FAIL:-0} )); then echo "Connection closed by UNKNOWN port 65535" >&2; exit 255; fi',
         // firewall_check reads the ruleset: FAKE_RULESET (a file), else rotifer's table alone.
         'if grep -q "^# loadtest firewall check" "$FAKE_LOG/ssh.$n.stdin"; then cat "${FAKE_RULESET:-$(dirname "$0")/ruleset-default}"; fi',
         // A script that contains FAKE_FAIL_ON fails, as a remote command would.
         'if [ -n "${FAKE_FAIL_ON:-}" ] && grep -qF "$FAKE_FAIL_ON" "$FAKE_LOG/ssh.$n.stdin"; then echo "failed here" >&2; exit 1; fi',
+        // FAKE_FAIL_RE: the same for an extended regular expression.
+        'if [ -n "${FAKE_FAIL_RE:-}" ] && grep -qE "$FAKE_FAIL_RE" "$FAKE_LOG/ssh.$n.stdin"; then echo "failed here" >&2; exit 1; fi',
+        // node-host.sh clock answers this machine's wall clock in ms, as on a machine.
+        'if grep -qF "node-host.sh\\" clock" "$FAKE_LOG/ssh.$n.stdin"; then tm; echo; fi',
         // The bootstrap diag script also runs rotifer-node-status: only the address lookup is answered.
         'if grep -q "rotifer-node-status | sed" "$FAKE_LOG/ssh.$n.stdin"; then echo "/ip4/198.51.100.1/tcp/${FAKE_BOOT_PORT:-19000}/p2p/12D3KooWFake"; fi',
         // node-host.sh connected / probe on a worker, as FAKE_CONNECTED ("C T") and FAKE_PROBE (a TCP state) say.
@@ -1037,6 +1055,16 @@ describe("cloud runs past up (fake ssh)", () => {
       "--collect-seconds", String(collect), "--settle-seconds", "0",
     ];
     const count = (log: string, what: RegExp) => scripts(log).filter((x) => what.test(x)).length;
+    /** Each call (FAKE_TIMES): what it ran (C collect, K clock, A announce, - other), on which machine, start and end in ms. */
+    const calls = (log: string) =>
+      scripts(log).map((x, i) => {
+        const [start, end] = readFileSync(join(log, `ssh.${i + 1}.time`), "utf-8").trim().split(" ").map(Number);
+        const kind = /'collect'/.test(x) ? "C" : /node-host\.sh" clock/.test(x) ? "K" : /'announce'/.test(x) ? "A" : "-";
+        return { kind, machine: /--machine '([^']+)'/.exec(x)?.[1] ?? "", start, end };
+      });
+    /** What is there right after run exits; compared again later, nothing may have changed. */
+    const snapshot = (c: { dir: string; log: string }) =>
+      [join(c.log, "ssh.args"), join(c.dir, "clocks.jsonl")].map((f) => (existsSync(f) ? readFileSync(f, "utf-8") : "")).join("\n--\n");
 
     it("8 workers whose ssh calls take 0.5 s each: announcements keep the interval, every machine is collected", async () => {
       const c = eightWorkers("run-many");
@@ -1058,11 +1086,24 @@ describe("cloud runs past up (fake ssh)", () => {
         expect(count(c.log, new RegExp(`'collect' .*--machine 't1-w${i}'`)), `t1-w${i} collected`).toBeGreaterThanOrEqual(2);
       }
       expect(r.err).not.toContain("collect failed");
+      // Each round reads every machine's clock into clocks.jsonl.
+      const clocks = readFileSync(join(c.dir, "clocks.jsonl"), "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+      for (let i = 1; i <= 8; i++) {
+        const mine = clocks.filter((x) => x.machine === `t1-w${i}`);
+        expect(mine.length, `t1-w${i} clocks`).toBeGreaterThanOrEqual(2);
+        for (const x of mine) expect(Math.abs(x.offsetMs), "same machine here: offset near 0").toBeLessThan(5000);
+      }
     }, 90_000);
 
     it("collect failing on every machine 3 rounds in a row stops run with an error, not a silent run to the deadline", async () => {
       const c = eightWorkers("run-dead");
       const r = await runAsync(runArgs(c.dir, 40, 1, 1), { ...c.env, FAKE_FAIL_ON: "'collect'" });
+      // Every call run made has finished by the time it exits: none starts,
+      // or writes clocks.jsonl, afterwards (macOS CI, 12-07: call 113 had
+      // not read its script yet when run had exited).
+      const atExit = snapshot(c);
+      await new Promise((res) => setTimeout(res, 2000));
+      expect(snapshot(c), "ssh calls and clocks.jsonl 2 s after run exited").toBe(atExit);
       expect(r.code).toBe(1);
       expect(r.err).toContain("collect failed on all 8 machines 3 rounds in a row");
       expect(r.err).toContain("run down");
@@ -1071,10 +1112,10 @@ describe("cloud runs past up (fake ssh)", () => {
     }, 90_000);
 
     // DIAG (temporary, T-252 #665): which ssh call outlives run when collect fails everywhere?
-    it("DIAG T-252: trace the dead-rounds run 8 times (fails on purpose, prints the trace)", async () => {
+    it("DIAG T-252: trace the dead-rounds run 16 times (fails on purpose, prints the trace)", async () => {
       const bv = spawnSync("bash", ["-c", "echo $BASH_VERSION"], { encoding: "utf-8" }).stdout.trim();
       const report: string[] = [`bash ${bv} on ${process.platform}`];
-      for (let i = 1; i <= 8; i++) {
+      for (let i = 1; i <= 16; i++) {
         const c = eightWorkers(`diag-${i}`);
         const t0 = Date.now();
         const res = await new Promise<{ code: number; pid: number; exitAt: number; closeAt: number; err: string }>((resolve) => {
@@ -1116,13 +1157,95 @@ describe("cloud runs past up (fake ssh)", () => {
           ...late.map((l) => `  after exit: ${l} (+${Number(l.split(" ").at(-1)) - res.exitAt} ms)`),
           ...noExit.map((l) => `  no exit line: ${l}`),
           ...trace.filter((l) => l.startsWith("G ")).map((l) => `  signal: ${l}`),
-          ...missing.map((k) => `  missing ${k}: ${trace.filter((l) => l.split(" ")[1] === String(k)).join(" | ")}`),
+          ...(missing.length ? trace.filter((l) => /^[RSB] /.test(l)).map((l) => `  t ${l}`) : []),
+          ...res.err.split("\n").filter((l) => l && !/collect failed on t1-w|failed here|rounds in a row/.test(l)).map((l) => `  err: ${l}`),
         );
       }
       writeFileSync(join(ROOT, "diag-t252.txt"), report.join("\n"));
       // Fails on purpose so CI prints the report; removed with the fix.
       expect(`DIAG-T252\n${report.join("\n")}\nDIAG-T252-END`).toBe("");
-    }, 240_000);
+    }, 400_000);
+
+    it("a slow round does not hold back publishing, and the next round waits until it is done", async () => {
+      const c = eightWorkers("run-slow");
+      // Collect takes 3 s; announcements are due every second and a round every second.
+      const r = await runAsync(runArgs(c.dir, 6, 1, 1), { ...c.env, FAKE_COLLECT_SECONDS: "3", FAKE_TIMES: "1" });
+      expect(r.code, r.err).toBe(0);
+      const all = calls(c.log);
+      const collects = all.filter((x) => x.kind === "C");
+      const announces = all.filter((x) => x.kind === "A");
+      expect(announces.length).toBe(6);
+      // Publishing went on while a round was out.
+      const during = announces.filter((a) => collects.some((col) => a.start > col.start && a.start < col.end));
+      expect(during.length, "announcements sent while a collect was running").toBeGreaterThan(0);
+      // Never two collects of one machine at once: a round still running when the next is due is skipped.
+      for (let i = 1; i <= 8; i++) {
+        const mine = collects.filter((x) => x.machine === `t1-w${i}`).sort((a, b) => a.start - b.start);
+        expect(mine.length, `t1-w${i} collected`).toBeGreaterThanOrEqual(2);
+        for (let j = 1; j < mine.length; j++) expect(mine[j].start, `t1-w${i} collect ${j + 1} starts after ${j} ended`).toBeGreaterThanOrEqual(mine[j - 1].end);
+      }
+    }, 90_000);
+
+    it("a round that works resets the count: failing two rounds in three never stops run", async () => {
+      const c = eightWorkers("run-flaky");
+      // Every machine's collect works on its 3rd, 6th, ... call: rounds fail, fail, work, fail, fail, work.
+      const r = await runAsync(runArgs(c.dir, 8, 1, 1), { ...c.env, FAKE_COLLECT_OK_EVERY: "3" });
+      expect(r.code, r.err).toBe(0);
+      expect(r.err).toContain("collect failed on t1-w1");
+      expect(r.err).not.toContain("rounds in a row");
+      // At least 4 rounds, so a count that is not reset would have reached 3.
+      expect(count(c.log, /'collect'/)).toBeGreaterThanOrEqual(4 * 8);
+    }, 90_000);
+
+    it("collect failing on one machine only does not stop run", async () => {
+      const c = eightWorkers("run-one-down");
+      const r = await runAsync(runArgs(c.dir, 6, 1, 1), { ...c.env, FAKE_FAIL_RE: "'collect'.*--machine 't1-w1'" });
+      expect(r.code, r.err).toBe(0);
+      expect(r.err).toContain("collect failed on t1-w1");
+      expect(r.err).not.toContain("collect failed on t1-w2");
+      expect(r.err).not.toContain("rounds in a row");
+      // At least 3 rounds: counting that machine alone would have stopped run.
+      expect(count(c.log, /'collect'.*--machine 't1-w1'/)).toBeGreaterThanOrEqual(3);
+    }, 90_000);
+
+    it("a run stopped by a signal leaves no ssh call running", async () => {
+      const c = eightWorkers("run-term");
+      const t0 = Date.now();
+      const r = await new Promise<{ code: number | null; signal: string | null; closeAfterKill: number }>((resolve) => {
+        const child = spawn("bash", [join(DIR, "loadtest.sh"), ...runArgs(c.dir, 20, 1, 1)], {
+          env: { ...process.env, LOADTEST_TOKEN_FILE: "", ...c.env, FAKE_COLLECT_SECONDS: "8" },
+        });
+        child.stdout.on("data", () => {});
+        child.stderr.on("data", () => {});
+        let killedAt = 0;
+        // 3 s in, a round's collects are out (they take 8 s).
+        setTimeout(() => {
+          killedAt = Date.now();
+          child.kill("SIGTERM");
+        }, 3000);
+        setTimeout(() => child.kill("SIGKILL"), 60_000);
+        // close: run and everything holding its output have ended.
+        child.on("close", (code, signal) => resolve({ code, signal, closeAfterKill: Date.now() - killedAt }));
+      });
+      expect(Date.now() - t0).toBeGreaterThan(3000);
+      expect(count(c.log, /'collect'/), "a round was out").toBeGreaterThanOrEqual(1);
+      expect(r.closeAfterKill, "ms from SIGTERM until nothing of run is left").toBeLessThan(3000);
+      const atExit = snapshot(c);
+      await new Promise((res) => setTimeout(res, 2000));
+      expect(snapshot(c), "ssh calls and clocks.jsonl 2 s after run ended").toBe(atExit);
+    }, 90_000);
+
+    it("refuses a run whose settle time alone would run into the fetch margin", async () => {
+      // 3 announcements fit (2 s); with 120 s to settle they end 2 min out, past the margin 60 s away.
+      const c = eightWorkers("run-settle", `DEADLINE_MS=${Date.now() + 120_000}\n`);
+      const args = runArgs(c.dir, 3, 1, 1);
+      args[args.indexOf("--settle-seconds") + 1] = "120";
+      const r = await runAsync(args, { ...c.env, LOADTEST_FETCH_MARGIN_SECONDS: "60" });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("would end after the machines' deadline less 1 min for fetch");
+      expect(count(c.log, /'announce'/)).toBe(0);
+      expect(r.secs).toBeLessThan(20);
+    }, 90_000);
 
     it("refuses, before publishing anything, a run that would end inside the fetch margin before the deadline", async () => {
       const deadline = Date.now() + 10 * 60_000;
@@ -1135,15 +1258,17 @@ describe("cloud runs past up (fake ssh)", () => {
     }, 90_000);
 
     it("stops publishing once the fetch margin before the deadline is reached, and says so", async () => {
-      // Fits when it starts (9 s of announcements, 12 s left before the
-      // margin), but every call takes 1 s, so publishing falls behind.
-      const c = eightWorkers("run-margin", `DEADLINE_MS=${Date.now() + 13_000}\n`);
-      const r = await runAsync(runArgs(c.dir, 10, 1, 5), { ...c.env, FAKE_SSH_DELAY: "1", LOADTEST_FETCH_MARGIN_SECONDS: "1" });
+      // Fits when it starts (19 s of announcements, 30 s left before the
+      // margin), but every call takes 1 s, so publishing falls behind
+      // (20 announcements of 3 calls: over 60 s). It stops at the margin,
+      // 30 s in, not at the deadline 75 s in.
+      const c = eightWorkers("run-margin", `DEADLINE_MS=${Date.now() + 75_000}\n`);
+      const r = await runAsync(runArgs(c.dir, 20, 1, 5), { ...c.env, FAKE_SSH_DELAY: "1", LOADTEST_FETCH_MARGIN_SECONDS: "45" });
       expect(r.code).toBe(1);
-      expect(r.err).toContain("stopped publishing at the machines' deadline less 1 s for fetch");
+      expect(r.err).toContain("stopped publishing at the machines' deadline less 45 s for fetch");
       expect(r.err).toContain("fetch now");
-      expect(count(c.log, /'announce'/)).toBeLessThan(10);
-      expect(r.secs).toBeLessThan(30);
+      expect(count(c.log, /'announce'/)).toBeLessThan(20);
+      expect(r.secs, "stopped at the margin, 30 s in").toBeLessThan(50);
     }, 90_000);
   });
 

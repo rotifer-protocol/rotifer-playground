@@ -822,14 +822,17 @@ host_cmd() {
 # through the run's proxy, 8 workers took 43 s a round (b3-1b, 12-07).
 # Prints "FAILED MACHINES": on how many machines collect failed.
 collect_round() {
-	local name id ip role dir n=0 failed
+	local name id ip role dir n=0 failed pid pids=()
 	dir="$(mktemp -d "$RUN_DIR/.round.XXXXXX")"
 	while IFS=$'\t' read -r name id ip role _; do
 		if [[ "$PROVIDER" != local && "$role" == bootstrap ]]; then continue; fi
 		n=$((n + 1))
 		collect_machine "$name" "$ip" "$dir" &
+		pids+=("$!")
 	done < <(machines)
-	wait
+	# Each machine by its pid: a bare `wait` returned while some machines
+	# were still collecting (macOS CI, 12-07).
+	for pid in "${pids[@]}"; do wait "$pid" || true; done
 	failed="$(find "$dir" -name '*.failed' | wc -l | tr -d ' ')"
 	rm -rf "$dir"
 	printf '%s %s\n' "$failed" "$n"
@@ -853,6 +856,27 @@ collect_machine() {
 			'{machine: $m, localBeforeMs: $t0, localAfterMs: $t1, remoteMs: $r, offsetMs: ($r - (($t0 + $t1) / 2))}' \
 			>>"$RUN_DIR/clocks.jsonl"
 	fi
+}
+
+# kill_tree PID: PID and every process under it. Each is stopped first,
+# so it starts nothing new while its children are listed and killed.
+kill_tree() {
+	local c
+	kill -STOP "$1" 2>/dev/null || return 0
+	for c in $(pgrep -P "$1" || true); do kill_tree "$c"; done
+	kill -TERM "$1" 2>/dev/null || true
+	kill -CONT "$1" 2>/dev/null || true
+}
+
+# stop_round: kill the round still running, with every machine's ssh call
+# in it, and wait until it is gone, so no call outlives run. Only while
+# round_pid is still this shell's child: a finished one's pid can belong
+# to another process by now.
+stop_round() {
+	[[ -n "${round_pid:-}" ]] || return 0
+	if [[ "$(ps -o ppid= -p "$round_pid" 2>/dev/null | tr -d ' ')" == "$$" ]]; then kill_tree "$round_pid"; fi
+	wait "$round_pid" 2>/dev/null || true
+	round_pid=""
 }
 
 # round_result FILE: count a finished background round (FILE holds what
@@ -906,8 +930,9 @@ cmd_run() {
 	local dead_rounds=0 round_pid="" round_out="$RUN_DIR/.round.out"
 	# Collection runs in the background, so a slow round never holds back
 	# an announcement; a round still running when the next is due is
-	# skipped. Killed if run stops early.
-	trap '[[ -n "$round_pid" ]] && kill "$round_pid" 2>/dev/null; true' EXIT
+	# skipped. If run stops early (an error, a signal), the round is
+	# killed with its ssh calls.
+	trap 'stop_round' EXIT
 	next_pub="$(now_ms)"
 	next_col="$next_pub"
 	end_ms=0

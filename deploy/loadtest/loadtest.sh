@@ -304,7 +304,7 @@ cmd_install() {
 	# provider can, replace one that never answers (ready_or_replace).
 	# Read first: replacing rewrites machines.tsv.
 	while IFS= read -r line; do waits+=("$line"); done < <(machines)
-	for line in "${waits[@]}"; do
+	for line in ${waits[@]+"${waits[@]}"}; do
 		IFS=$'\t' read -r name id ip role region <<<"$line"
 		if declare -F provider_replace_firewall >/dev/null; then
 			ready_or_replace "$name" "$id" "$ip" "$role" "$region"

@@ -110,6 +110,16 @@ a deleted machine's address to the next new one, with a new key. Each
 machine gets one SSH connection, reused by every call for 2 minutes after
 the last (socket in `/tmp/rotifer-lt-<uid>/`).
 
+An ssh or scp call whose connection drops (exit 255) is tried again: 4
+tries in all, waiting 3, 6 and 12 s (`LOADTEST_SSH_TRIES`,
+`LOADTEST_SSH_RETRY_WAIT`; both estimates), with the machine and the try in
+the log. A remote command that fails by itself is not tried again. No try
+starts past the machines' deadline, nor, in `run`, past its stop line (the
+deadline less the fetch margin). A retried call can run its remote step a
+second time: every step allows that (`node-host.sh announce` and `search`
+skip a gene they already recorded), except `node-host.sh start`, which
+refuses nodes already started.
+
 A Vultr run takes at most
 49 machines: its firewall group holds 50 rules, one per machine plus SSH.
 `up` refuses a bigger run before renting anything.

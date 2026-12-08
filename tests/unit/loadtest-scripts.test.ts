@@ -280,6 +280,12 @@ describe("cloud runs past up (fake ssh)", () => {
         "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/ssh.args\"",
         'rm -f "$FAKE_LOG/lock"',
         'cat >"$FAKE_LOG/ssh.$n.stdin"',
+        // FAKE_DROP_ON: the first FAKE_DROP_TIMES calls (all, if unset) whose script contains it drop their
+        // connection (exit 255), as w3's ufw step did in b3-1e.
+        'if [ -n "${FAKE_DROP_ON:-}" ] && grep -qF -- "$FAKE_DROP_ON" "$FAKE_LOG/ssh.$n.stdin"; then',
+        '  lock; d=$(( $(cat "$FAKE_LOG/drops" 2>/dev/null || echo 0) + 1 )); echo "$d" >"$FAKE_LOG/drops"; rm -f "$FAKE_LOG/lock"',
+        '  if (( d <= ${FAKE_DROP_TIMES:-1000000} )); then echo "Connection closed by UNKNOWN port 65535" >&2; exit 255; fi',
+        'fi',
         // FAKE_DEAD_RE: a machine whose address matches never answers, as 45.77.67.69 through the proxy (b3-1c, b3-1d).
         'if [ -n "${FAKE_DEAD_RE:-}" ] && printf "%s\\n" "$*" | grep -qE "root@(${FAKE_DEAD_RE})( |$)"; then echo "Connection closed by UNKNOWN port 65535" >&2; exit 255; fi',
         // FAKE_TIMES: each call's start and end (ms) in ssh.N.time, to see which calls overlapped.
@@ -318,7 +324,18 @@ describe("cloud runs past up (fake ssh)", () => {
       ].join("\n"),
     );
     writeFileSync(join(BIN, "ruleset-default"), ROTIFER_TABLE);
-    writeFileSync(join(BIN, "scp"), ["#!/bin/bash", "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/scp.args\"", "exit 0", ""].join("\n"));
+    writeFileSync(
+      join(BIN, "scp"),
+      [
+        "#!/bin/bash",
+        "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/scp.args\"",
+        // FAKE_SCP_DROPS: the first N calls drop their connection (scp exits 255 then too).
+        'n=$(( $(cat "$FAKE_LOG/scp.n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$FAKE_LOG/scp.n"',
+        'if (( n <= ${FAKE_SCP_DROPS:-0} )); then echo "scp: Connection closed" >&2; exit 255; fi',
+        "exit 0",
+        "",
+      ].join("\n"),
+    );
     chmodSync(join(BIN, "ssh"), 0o755);
     chmodSync(join(BIN, "scp"), 0o755);
   });
@@ -396,6 +413,67 @@ describe("cloud runs past up (fake ssh)", () => {
     expect(ports).toEqual(["ROTIFER_P2P_PORT=19000"]);
     // And the machine checks the edit took, instead of running on another port.
     expect(boot).toContain('grep -qx "ROTIFER_P2P_PORT=19000" /etc/rotifer/p2p.env');
+  });
+
+  // b3-1e (12-07): w3's ufw step exited 255, "Connection closed by UNKNOWN
+  // port 65535", after every other call to it had worked, and the run
+  // stopped. A call whose connection drops is now tried again.
+  describe("an ssh or scp call whose connection drops is tried again (T-252 b3-1e)", () => {
+    const UFW = "# loadtest ufw";
+    const quick = { LOADTEST_SSH_RETRY_WAIT: "0.05" };
+    /** The ufw step's calls, by machine address. */
+    const ufwCalls = (log: string) =>
+      lines(join(log, "ssh.args"))
+        .map((a, i) => [a, readFileSync(join(log, `ssh.${i + 1}.stdin`), "utf-8")] as const)
+        .filter(([, x]) => x.startsWith(UFW))
+        .map(([a]) => a.match(/root@(\S+)/)?.[1]);
+
+    it("install goes on when a step's connection drops twice, logging the machine and the try", () => {
+      const { dir, log, env } = cloudRun("drop-twice");
+      const r = sh("loadtest.sh", install(dir), { ...env, ...quick, FAKE_DROP_ON: UFW, FAKE_DROP_TIMES: "2" });
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain("install: done on every machine");
+      expect(r.err).toContain("t1-b1 (198.51.100.1): ssh exited 255 (Connection closed by UNKNOWN port 65535); trying again in 0.05 s (try 2 of 4)");
+      expect(r.err).toContain("t1-b1 (198.51.100.1): ssh exited 255 (Connection closed by UNKNOWN port 65535); trying again in 0.1 s (try 3 of 4)");
+      expect(ufwCalls(log)).toEqual(["198.51.100.1", "198.51.100.1", "198.51.100.1", "198.51.100.2"]);
+    });
+
+    it("stops after 4 tries when every one drops", () => {
+      const { dir, log, env } = cloudRun("drop-always");
+      const r = sh("loadtest.sh", install(dir), { ...env, ...quick, FAKE_DROP_ON: UFW });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("t1-b1 (198.51.100.1): ssh exited 255 on try 4 of 4");
+      expect(r.err).toContain("could not let 19000/tcp through ufw on t1-b1: ssh exited 255");
+      expect(r.out).not.toContain("install: done");
+      expect(ufwCalls(log)).toEqual(["198.51.100.1", "198.51.100.1", "198.51.100.1", "198.51.100.1"]);
+    });
+
+    it("does not try again a remote command that fails by itself (exit 1)", () => {
+      const { dir, log, env } = cloudRun("remote-fails");
+      const r = sh("loadtest.sh", install(dir), { ...env, ...quick, FAKE_FAIL_ON: UFW });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("could not let 19000/tcp through ufw on t1-b1: exit 1");
+      expect(r.err).not.toContain("trying again");
+      expect(ufwCalls(log)).toEqual(["198.51.100.1"]);
+    });
+
+    it("does not try again past the machines' deadline, when they have powered off", () => {
+      const { dir, log, env } = cloudRun("drop-late", `DEADLINE_MS=${Date.now() - 1000}\n`);
+      const r = sh("loadtest.sh", install(dir), { ...env, ...quick, FAKE_DROP_ON: UFW });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("t1-b1 (198.51.100.1): ssh exited 255 (Connection closed by UNKNOWN port 65535); not trying again: past the machines' deadline");
+      expect(ufwCalls(log)).toEqual(["198.51.100.1"]);
+    });
+
+    it("fetch gets every machine's results when scp's connection drops twice", () => {
+      const { dir, log, env } = cloudRun("scp-drop");
+      const r = sh("loadtest.sh", ["fetch", "--run-dir", dir], { ...env, ...quick, FAKE_SCP_DROPS: "2" });
+      expect(r.code, r.err).toBe(0);
+      expect(r.err).not.toContain("fetch failed");
+      expect(r.err).toContain("t1-b1 (198.51.100.1): scp exited 255 (scp: Connection closed); trying again in 0.05 s (try 2 of 4)");
+      const fetched = lines(join(log, "scp.args")).map((a) => a.match(/root@([^:]+):/)?.[1]);
+      expect(fetched).toEqual(["198.51.100.1", "198.51.100.1", "198.51.100.1", "198.51.100.2"]);
+    });
   });
 
   // b3-1c and b3-1d (12-07): 45.77.67.69 never answered SSH through the
@@ -1414,6 +1492,22 @@ describe("cloud runs past up (fake ssh)", () => {
       expect(count(c.log, /'announce'/)).toBeLessThan(20);
       expect(r.secs, "stopped at the margin, 30 s in").toBeLessThan(50);
     }, 90_000);
+
+    it("tries a dropped call again, but never past the stop line (T-252 b3-1e)", async () => {
+      // The stop line is 30 s in (deadline 75 s, margin 45 s). Every announce
+      // drops, and tries wait 20 s, then 40 s. The first announcement's
+      // second try starts 20 s in; a third would start past the stop line, so
+      // there is none, and the four later announcements get one try each.
+      // Against the deadline alone, the first would try again at 60 s.
+      const c = eightWorkers("run-retry-stop", `DEADLINE_MS=${Date.now() + 75_000}\n`);
+      const r = await runAsync(runArgs(c.dir, 5, 5, 5), {
+        ...c.env, LOADTEST_FETCH_MARGIN_SECONDS: "45", FAKE_DROP_ON: "'announce'", LOADTEST_SSH_RETRY_WAIT: "20",
+      });
+      expect(r.err).toMatch(/ssh exited 255 \(Connection closed by UNKNOWN port 65535\); trying again in 20 s \(try 2 of 4\)/);
+      expect(r.err).toMatch(/ssh exited 255 \(Connection closed by UNKNOWN port 65535\); not trying again: past the run's stop line/);
+      expect(count(c.log, /'announce'/)).toBe(6);
+      expect(r.secs, "no try past the stop line, 30 s in").toBeLessThan(45);
+    }, 120_000);
   });
 
   describe("start lists the cloud firewall's rules when no node connects (T-252 b3-1a)", () => {
@@ -2147,5 +2241,39 @@ describe("node-host.sh collect: memory (T-252 ①)", () => {
     // Pss_Anon is not Pss: only the "Pss:" line counts.
     expect(lines[0]).toMatchObject({ node: 1, ok: true, rssAnonKb: 25_000, pssKb: 33_000, p2pMemory: MEMORY });
     expect(lines[1]).toMatchObject({ node: 2, ok: true, rssAnonKb: null, pssKb: null, p2pMemory: null });
+  });
+});
+
+
+describe("node-host.sh announce and search run once per gene, though ssh tries them again (T-252 b3-1e)", () => {
+  const nh = (args: string[]) => sh("node-host.sh", args);
+  it("announce skips a gene already in published.jsonl", () => {
+    const out = join(ROOT, "nh-once-out");
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, "published.jsonl"), `${JSON.stringify({ machine: "m", node: 1, gene: "lt-t1-1", geneId: `v2:${"a".repeat(64)}` })}\n`);
+    // No nodes.tsv under --root: announcing for real would stop at "no node 1".
+    const root = join(ROOT, "nh-once-root");
+    mkdirSync(root, { recursive: true });
+    const again = nh(["announce", "--root", root, "--machine", "m", "--node", "1", "--gene", "lt-t1-1", "--out", out]);
+    expect(again.code, again.err).toBe(0);
+    expect(again.err).toContain("lt-t1-1 is already in published.jsonl; not announcing it again");
+    expect(readFileSync(join(out, "published.jsonl"), "utf-8").trim().split("\n")).toHaveLength(1);
+    const other = nh(["announce", "--root", root, "--machine", "m", "--node", "1", "--gene", "lt-t1-2", "--out", out]);
+    expect(other.code).not.toBe(0);
+  });
+
+  it("search skips a gene ID already in search.jsonl", () => {
+    const out = join(ROOT, "nh-once-search");
+    mkdirSync(out, { recursive: true });
+    const id = `v2:${"b".repeat(64)}`;
+    writeFileSync(join(out, "search.jsonl"), `${JSON.stringify({ machine: "m", node: 2, geneId: id, found: true })}\n`);
+    const root = join(ROOT, "nh-once-root");
+    mkdirSync(root, { recursive: true });
+    const again = nh(["search", "--root", root, "--machine", "m", "--node", "2", "--gene-id", id, "--out", out]);
+    expect(again.code, again.err).toBe(0);
+    expect(again.err).toContain(`${id} is already in search.jsonl; not searching again`);
+    expect(readFileSync(join(out, "search.jsonl"), "utf-8").trim().split("\n")).toHaveLength(1);
+    const other = nh(["search", "--root", root, "--machine", "m", "--node", "2", "--gene-id", `v2:${"c".repeat(64)}`, "--out", out]);
+    expect(other.code).not.toBe(0);
   });
 });

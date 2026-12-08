@@ -250,6 +250,30 @@ every machine, the cloud bootstrap machines included:
 
 The node-side checks are `node-host.sh connected`, `probe` and `diag`.
 
+**How fetch brings the results back.** On b3-1f (12-08) each worker's
+`received.jsonl` was about 190 MB, and fetching one through the run's proxy
+took about 7 minutes; one machine after another, `down` fetched for 56
+minutes while all 9 machines were billed. Now:
+
+- Each machine packs its results first (tar, then zstd; `install` adds
+  zstd), and this computer unpacks them into `results/<machine>/`, the same
+  files as before, so `analyze.mts` reads them unchanged. zstd made
+  b3-1f-w1's 189 MB into 0.6 MB (gzip: 36 MB), since each line repeats its
+  node's whole list. Where zstd is missing, on the machine or here, it is
+  gzip (`LOADTEST_FETCH_KIND=gz` forces it); where packing fails, the files
+  are fetched as they are (`LOADTEST_FETCH_PACK=0` always does that).
+- The machines are diagnosed, packed and fetched 8 at once
+  (`LOADTEST_FETCH_JOBS`; an estimate of what the proxy carries), each call
+  still tried again when its connection drops. The log gives each machine's
+  seconds and sizes, then how many were fetched and which were not.
+- Before fetching, the log estimates how long it will take
+  (`LOADTEST_FETCH_KBPS`, 450 KB/s a connection, from b3-1f) against the
+  time left. Nothing is fetched past the machines' deadline less 2 minutes
+  (`LOADTEST_DELETE_MARGIN_SECONDS`, an estimate of what `down` needs to
+  delete them): a fetch still running then is stopped, the machines left
+  are named, and `down` deletes every machine on time. `fetch` exits 1 when
+  any machine was not fetched; `down` deletes anyway.
+
 ## How collection works
 
 **Timing.** Every ssh call through the run's proxy took about 1.7 s on

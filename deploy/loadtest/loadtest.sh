@@ -341,7 +341,7 @@ cmd_install() {
 		if [[ "$role" == worker ]]; then
 			script="set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq curl jq xz-utils >/dev/null
+apt-get update -qq && apt-get install -y -qq curl jq xz-utils zstd >/dev/null
 t=\$(mktemp -d); f=node-v$node_version-linux-x64.tar.xz
 curl -fsSL --proto '=https' -o \"\$t/\$f\" https://nodejs.org/dist/v$node_version/\$f
 echo '$node_sha  '\"\$t/\$f\" | sha256sum -c --quiet -
@@ -354,7 +354,7 @@ mkdir -p /root/$REMOTE_ROOT && echo '$host_b64' | base64 -d >/root/$REMOTE_ROOT/
 		else
 			script="set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq git curl jq nftables >/dev/null
+apt-get update -qq && apt-get install -y -qq git curl jq nftables zstd >/dev/null
 rm -rf /root/rotifer-playground && mkdir /root/rotifer-playground && cd /root/rotifer-playground
 git init -q && git remote add origin https://github.com/rotifer-protocol/rotifer-playground.git
 git fetch -q --depth 1 origin $FLAG_deploy_commit && git checkout -q FETCH_HEAD
@@ -830,18 +830,22 @@ cloud_firewall_why() {
 # connect into its REMOTE_OUT/diag (node-host.sh diag); a cloud bootstrap
 # machine, which runs deploy/p2p-server, its node status, firewall and log.
 diag_all() {
-	local name id ip role line boot=()
+	local name id ip role
+	while IFS=$'\t' read -r name id ip role _; do diag_one "$name" "$ip" "$role"; done < <(machines)
+}
+
+# diag_one NAME IP ROLE: diag_all for one machine.
+diag_one() {
+	local name="$1" ip="$2" role="$3" line boot=()
 	if [[ -f "$RUN_DIR/bootstrap.addrs" ]]; then
 		while IFS= read -r line; do if [[ -n "$line" ]]; then boot+=(--bootstrap "$line"); fi; done <"$RUN_DIR/bootstrap.addrs"
 	fi
-	while IFS=$'\t' read -r name id ip role _; do
-		if [[ "$PROVIDER" != local && "$role" == bootstrap ]]; then
-			on "$name" "$ip" "$(bootstrap_diag_script)" || log "diag failed on $name"
-		else
-			host_cmd "$name" "$ip" diag ${boot[@]+"${boot[@]}"} || log "diag failed on $name"
-		fi
-		on "$name" "$ip" "$(firewall_diag_script)" || log "firewall diag failed on $name"
-	done < <(machines)
+	if [[ "$PROVIDER" != local && "$role" == bootstrap ]]; then
+		on "$name" "$ip" "$(bootstrap_diag_script)" || log "diag failed on $name"
+	else
+		host_cmd "$name" "$ip" diag ${boot[@]+"${boot[@]}"} || log "diag failed on $name"
+	fi
+	on "$name" "$ip" "$(firewall_diag_script)" || log "firewall diag failed on $name"
 }
 
 # firewall_diag_script: diag/firewall.txt, what can drop a packet before
@@ -1086,17 +1090,197 @@ cmd_fetch() {
 	fetch_all
 }
 
-fetch_all() {
-	local name id ip role
-	mkdir -p "$RUN_DIR/results"
-	diag_all
+# Fetching the results (T-252, b3-1f, 12-08): each worker's received.jsonl
+# was about 190 MB and took about 7 minutes through the run's proxy, one
+# machine after another, so down fetched for 56 minutes. Now each machine
+# first packs what it holds (tar, then zstd; gzip where zstd is missing,
+# here or there): zstd made b3-1f-w1's 189 MB into 0.6 MB, gzip into 36 MB,
+# since every line repeats its node's whole list. The machines are diagnosed,
+# packed and fetched LOADTEST_FETCH_JOBS at once (default 8), each call still
+# tried again when its connection drops (cloud_retry). Nothing is fetched
+# past the machines' deadline less LOADTEST_DELETE_MARGIN_SECONDS (default
+# 120 s, an estimate), so down still deletes them on time: a call running
+# then is stopped, and every machine not fetched is named in the log.
+FETCH_PACK=lt-pack # under the machine's home: the packed results
+
+# pack_script KIND: pack REMOTE_OUT into FETCH_PACK/out.tar.KIND (zst, or gz
+# when asked for gz or the machine has no zstd); print
+# "packed KIND BYTES UNPACKED_KB", or "packed none 0 0" when there is nothing.
+pack_script() {
+	printf '# loadtest pack\nset -euo pipefail\n'
+	# shellcheck disable=SC2016 # expanded on the machine
+	printf 'src="$MACHINE_HOME/%s"; pack="$MACHINE_HOME/%s"; want=%s\n' "$REMOTE_OUT" "$FETCH_PACK" "$1"
+	cat <<'EOF'
+rm -rf "$pack"; mkdir -p "$pack"
+if [ ! -d "$src" ]; then echo "packed none 0 0"; exit 0; fi
+raw=$(du -sk "$src" | cut -f1)
+if [ "$want" = zst ] && command -v zstd >/dev/null 2>&1; then
+	tar -C "$src" -cf - . | zstd -q -3 -T0 -o "$pack/out.tar.zst"; kind=zst
+else
+	tar -C "$src" -cf - . | gzip -6 >"$pack/out.tar.gz"; kind=gz
+fi
+echo "packed $kind $(wc -c <"$pack/out.tar.$kind" | tr -d ' ') $raw"
+EOF
+}
+
+# unpack KIND FILE DIR: what pack_script made, into DIR.
+unpack() {
+	case "$1" in
+	zst) zstd -q -d -c "$2" | tar -xf - -C "$3" ;;
+	gz) gzip -d -c "$2" | tar -xf - -C "$3" ;;
+	*) return 1 ;;
+	esac
+}
+
+mb() { awk -v b="$1" 'BEGIN { printf "%.1f MB", b / 1048576 }'; }
+secs_since() { awk -v a="$1" -v b="$(now_ms)" 'BEGIN { printf "%.1f", (b - a) / 1000 }'; }
+fetch_past_stop() { [[ -n "$FETCH_STOP_S" ]] && (($(date +%s) >= FETCH_STOP_S)); }
+
+# fetch_prepare NAME IP ROLE: diagnose the machine, then pack its results;
+# FETCH_STATE/NAME.pack then says what was packed. Without it, the results
+# are fetched unpacked.
+fetch_prepare() {
+	local name="$1" ip="$2" role="$3" out
+	diag_one "$name" "$ip" "$role"
+	[[ "${LOADTEST_FETCH_PACK:-1}" != 0 ]] || return 0
+	if out="$(on "$name" "$ip" "$(pack_script "$FETCH_KIND")")" &&
+		[[ "$(tail -n 1 <<<"$out")" =~ ^packed\ (zst|gz|none)\ ([0-9]+)\ ([0-9]+)$ ]]; then
+		printf '%s %s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" >"$FETCH_STATE/$name.pack"
+	else
+		log "$name: packing the results failed; fetching them unpacked"
+	fi
+}
+
+# fetch_one NAME IP: fetch the machine's results into results/NAME, packed
+# when fetch_prepare packed them. FETCH_STATE/NAME.done holds "ok" once done.
+fetch_one() {
+	local name="$1" ip="$2" kind bytes raw t0 dir="$RUN_DIR/results/$1" tmp="$FETCH_STATE/$1"
+	t0="$(now_ms)"
+	if [[ -f "$FETCH_STATE/$name.pack" ]]; then
+		read -r kind bytes raw <"$FETCH_STATE/$name.pack"
+		if [[ "$kind" == none ]]; then
+			log "$name: no results on the machine"
+			echo ok >"$FETCH_STATE/$name.done"
+			return 0
+		fi
+		rm -rf "$tmp"
+		mkdir -p "$tmp" "$dir"
+		if ! provider_fetch "$ip" "$name" "$FETCH_PACK" "$tmp"; then
+			log "fetch failed on $name"
+			return 1
+		fi
+		if unpack "$kind" "$tmp/out.tar.$kind" "$dir"; then
+			rm -rf "$tmp"
+			log "fetched $name in $(secs_since "$t0") s: $(mb "$bytes") packed ($kind), $(mb $((raw * 1024))) unpacked"
+			echo ok >"$FETCH_STATE/$name.done"
+			return 0
+		fi
+		log "$name: unpacking $tmp/out.tar.$kind failed; fetching the results unpacked"
+	fi
+	if provider_fetch "$ip" "$name" "$REMOTE_OUT" "$dir"; then
+		log "fetched $name in $(secs_since "$t0") s, unpacked: $(mb $(($(du -sk "$dir" | cut -f1) * 1024)))"
+		echo ok >"$FETCH_STATE/$name.done"
+	else
+		log "fetch failed on $name"
+		return 1
+	fi
+}
+
+# each_machine FN: FN NAME IP ROLE for every machine, FETCH_JOBS at once.
+# Past FETCH_STOP_S, the calls still running are stopped (kill_tree) and
+# the machines not started are skipped; each gets FETCH_STATE/NAME.stopped.
+each_machine() {
+	local fn="$1" name id ip role pids=() names=() n=0 i live
 	while IFS=$'\t' read -r name id ip role _; do
-		# Cloud bootstrap machines are not sampled; what they hold is diag/.
-		provider_fetch "$ip" "$name" "$REMOTE_OUT" "$RUN_DIR/results/$name" || log "fetch failed on $name"
+		while :; do
+			live=0
+			for ((i = 0; i < n; i++)); do if kill -0 "${pids[$i]}" 2>/dev/null; then live=$((live + 1)); fi; done
+			((live >= FETCH_JOBS)) && ! fetch_past_stop || break
+			sleep 0.2
+		done
+		if fetch_past_stop; then
+			: >"$FETCH_STATE/$name.stopped"
+			continue
+		fi
+		"$fn" "$name" "$ip" "$role" </dev/null &
+		pids[n]="$!" names[n]="$name" n=$((n + 1))
+	done < <(machines)
+	while :; do
+		live=0
+		for ((i = 0; i < n; i++)); do if kill -0 "${pids[$i]}" 2>/dev/null; then live=$((live + 1)); fi; done
+		((live)) || break
+		if fetch_past_stop; then
+			for ((i = 0; i < n; i++)); do
+				if kill -0 "${pids[$i]}" 2>/dev/null; then
+					kill_tree "${pids[$i]}"
+					: >"$FETCH_STATE/${names[$i]}.stopped"
+				fi
+			done
+			break
+		fi
+		sleep 0.2
+	done
+	for ((i = 0; i < n; i++)); do wait "${pids[$i]}" 2>/dev/null || true; done
+}
+
+fetch_all() {
+	local name id ip role kind bytes raw t0 n=0 got=0 packed=0 total=0 missing="" lanes est left margin
+	mkdir -p "$RUN_DIR/results"
+	FETCH_STATE="$RUN_DIR/.fetch"
+	rm -rf "$FETCH_STATE"
+	mkdir -p "$FETCH_STATE"
+	FETCH_JOBS="${LOADTEST_FETCH_JOBS:-8}"
+	# zst when this computer has zstd to unpack it (LOADTEST_FETCH_KIND=gz forces gzip).
+	FETCH_KIND="${LOADTEST_FETCH_KIND:-}"
+	if [[ -z "$FETCH_KIND" ]]; then
+		FETCH_KIND=gz
+		if command -v zstd >/dev/null 2>&1; then FETCH_KIND=zst; fi
+	fi
+	FETCH_STOP_S=""
+	margin="${LOADTEST_DELETE_MARGIN_SECONDS:-120}"
+	if [[ "${DEADLINE_MS:-}" =~ ^[0-9]+$ ]]; then
+		FETCH_STOP_S=$((DEADLINE_MS / 1000 - margin))
+		# A dropped call is tried again (cloud_retry), but never past here.
+		SSH_RETRY_UNTIL_MS=$((FETCH_STOP_S * 1000))
+	fi
+	t0="$(now_ms)"
+	if fetch_past_stop; then
+		log "fetch: past the machines' deadline less $margin s: nothing fetched, so the machines can be deleted on time"
+	else
+		each_machine fetch_prepare
+		while IFS=$'\t' read -r name _; do
+			if [[ -f "$FETCH_STATE/$name.pack" ]]; then
+				read -r kind bytes raw <"$FETCH_STATE/$name.pack"
+				packed=$((packed + 1)) total=$((total + bytes))
+			fi
+		done < <(machines)
+		# The rate is b3-1f's (190 MB in about 7 minutes a machine); how it
+		# holds with several connections at once is an estimate.
+		lanes=$((packed < FETCH_JOBS ? packed : FETCH_JOBS))
+		est=$(((total / 1024) / (${LOADTEST_FETCH_KBPS:-450} * (lanes > 0 ? lanes : 1)) + 1))
+		left="no deadline"
+		if [[ -n "$FETCH_STOP_S" ]]; then left="$((FETCH_STOP_S - $(date +%s))) s left before the machines' deadline less $margin s"; fi
+		log "fetch: $packed machine(s) packed, $(mb "$total") in all; about $est s at ${LOADTEST_FETCH_KBPS:-450} KB/s a connection, $FETCH_JOBS at once (estimates); $left"
+		if [[ -n "$FETCH_STOP_S" ]] && ((est > FETCH_STOP_S - $(date +%s))); then
+			log "fetch: that may not finish in time: what is not fetched $margin s before the deadline is left, so the machines can be deleted on time"
+		fi
+		each_machine fetch_one
+	fi
+	while IFS=$'\t' read -r name _; do
+		n=$((n + 1))
+		if [[ -f "$FETCH_STATE/$name.done" ]]; then
+			got=$((got + 1))
+		elif [[ -f "$FETCH_STATE/$name.stopped" ]] || fetch_past_stop; then
+			missing+=" $name (stopped: the machines' deadline less $margin s)"
+		else
+			missing+=" $name (failed)"
+		fi
 	done < <(machines)
 	if [[ -f "$RUN_DIR/clocks.jsonl" ]]; then cp "$RUN_DIR/clocks.jsonl" "$RUN_DIR/results/clocks.jsonl"; fi
 	cp "$RUN_DIR/machines.tsv" "$RUN_DIR/results/machines.tsv"
+	log "fetch: $got of $n machine(s) fetched in $(secs_since "$t0") s${missing:+; not fetched:$missing}"
 	printf 'fetch: results in %s/results\n' "$RUN_DIR"
+	[[ -z "$missing" ]]
 }
 
 # billed_count STEP: set BILLED to how many machines of the run the provider

@@ -42,7 +42,8 @@ Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
 
   install --run-dir DIR (--cli PATH | --cli-version V --deploy-commit SHA --bootstrap-quota-bytes N)
       local: use the CLI at PATH. cloud: first waits until every machine
-      answers SSH (up to 10 minutes); workers get Node (pinned SHA-256) and
+      answers SSH (up to 5 minutes each); on vultr, a machine that does not
+      is deleted and replaced, up to 2 times. Workers get Node (pinned SHA-256) and
       @rotifer/playground@V; bootstrap machines get deploy/p2p-server at
       commit SHA, as the official nodes run it, listening on --bootstrap-port;
       then each lets this run's workers past its per-IP connection limits
@@ -258,6 +259,8 @@ cmd_up() {
 		printf 'PROVIDER=%q\nRUN_ID=%q\nTTL_MINUTES=%q\nIMAGE=%q\nSSH_KEY_REF=%q\nSSH_KEY_FILE=%q\n' \
 			"$FLAG_provider" "$RUN_ID" "$TTL_MINUTES" "$IMAGE" "$SSH_KEY_REF" "$SSH_KEY_FILE"
 		printf 'PORT_FROM=%q\nPORT_TO=%q\nBOOTSTRAP_PORT=%q\n' "${FLAG_port_from:-}" "${FLAG_port_to:-}" "${FLAG_bootstrap_port:-}"
+		# For a machine install makes in place of one that never answers SSH.
+		printf 'TYPE=%q\n' "${FLAG_type:-}"
 		printf 'DEADLINE_MS=%q\n' "$(($(now_ms) + FLAG_ttl_minutes * 60000))"
 	} >"$RUN_DIR/run.env"
 	printf 'name\tid\tip\trole\tregion\n' >"$RUN_DIR/machines.tsv"
@@ -295,12 +298,20 @@ start_watchdog() {
 cmd_install() {
 	parse_flags "$@"
 	load_run
-	local name id ip role script
+	local name id ip role region script line waits=()
 	# A cloud machine has its address before sshd is up (11-29: every ssh
-	# 30 s after up was closed). Wait for each one, with a limit.
-	while IFS=$'\t' read -r name id ip role _; do
-		provider_wait_ready "$ip" "$name"
-	done < <(machines)
+	# 30 s after up was closed). Wait for each one, with a limit; where the
+	# provider can, replace one that never answers (ready_or_replace).
+	# Read first: replacing rewrites machines.tsv.
+	while IFS= read -r line; do waits+=("$line"); done < <(machines)
+	for line in "${waits[@]}"; do
+		IFS=$'\t' read -r name id ip role region <<<"$line"
+		if declare -F provider_replace_firewall >/dev/null; then
+			ready_or_replace "$name" "$id" "$ip" "$role" "$region"
+		else
+			provider_wait_ready "$ip" "$name"
+		fi
+	done
 	if [[ "$PROVIDER" == local ]]; then
 		require cli
 		[[ -x "$FLAG_cli" ]] || die "--cli $FLAG_cli is not an executable file"
@@ -360,6 +371,76 @@ grep -qx \"ROTIFER_P2P_PORT=$BOOTSTRAP_PORT\" /etc/rotifer/p2p.env
 	allow_workers
 	firewall_check install
 	printf 'install: done on every machine\n'
+}
+
+# How many times install replaces one machine whose SSH never answers.
+# b3-1c and b3-1d (12-07): 45.77.67.69 never answered SSH through the run's
+# proxy (62 tries that day, every one timed out) while the other 8 machines
+# did, and Vultr gave the same address to both runs. A new machine usually
+# gets another address.
+REPLACE_MAX=2
+
+# ready_or_replace NAME ID IP ROLE REGION: return once the machine answers
+# SSH. One that has not within ssh_wait_limit seconds is deleted and a new
+# one made in its place: same role, region and type, named NAME-r1 (then
+# -r2), carrying the run's tag (so down and the watchdog delete it), with
+# its line in machines.tsv and the firewall rule of the address it
+# replaces. A new machine at an address that already did not answer is
+# replaced at once, without waiting. After REPLACE_MAX replacements, stop.
+ready_or_replace() {
+	local name="$1" id="$2" ip="$3" role="$4" region="$5" base="$1" n0=0 k=0 limit why line new_name new_id new_ip
+	local bad=() ttl billed="the machines are still billed: run down"
+	limit="$(ssh_wait_limit)"
+	if [[ "$name" =~ ^(.*-[bw][0-9]+)-r([0-9]+)$ ]]; then base="${BASH_REMATCH[1]}" n0="${BASH_REMATCH[2]}"; fi
+	while :; do
+		if [[ " ${bad[*]:-} " == *" $ip "* ]]; then
+			why="it got $ip again, which did not answer"
+		elif cloud_ssh_ready "$ip" "$limit"; then
+			log "$name ($ip): SSH answered after $SSH_WAITED s"
+			return 0
+		else
+			why="SSH did not answer within $limit s: ${SSH_LAST_ERROR:-no error text}"
+			bad+=("$ip")
+		fi
+		if ((k == REPLACE_MAX)); then
+			die "$name ($ip): $why. Replaced $k times already; addresses that did not answer: $(sed 's/ /, /g' <<<"${bad[*]}"). Not going on ($billed)"
+		fi
+		[[ -n "${TYPE:-}" ]] ||
+			die "$name ($ip): $why. Not replaced: $RUN_DIR/run.env has no TYPE (set up by an older loadtest.sh) ($billed)"
+		k=$((k + 1))
+		new_name="$base-r$((n0 + k))"
+		log "$name ($ip): $why; replacing it with $new_name ($k of $REPLACE_MAX)"
+		provider_delete "$id" || die "$name ($ip): deleting $id to replace it failed; not going on ($billed)"
+		log "deleted $name ($id)"
+		ttl="$(ttl_left)"
+		line="$(TTL_MINUTES="$ttl" provider_create "$new_name" "$region" "$TYPE")"
+		IFS=$'\t' read -r new_id new_ip <<<"$line"
+		replace_machine "$name" "$new_name" "$new_id" "$new_ip"
+		log "created $new_name ($role, $region) at $new_ip in place of $name ($ip)"
+		provider_replace_firewall "$ip" "$new_ip" "$new_id"
+		name="$new_name" id="$new_id" ip="$new_ip"
+	done
+}
+
+# ttl_left: whole minutes, rounded up, until the run's deadline (up's
+# --ttl-minutes), so a machine made later powers off with the others.
+ttl_left() {
+	local ms
+	[[ -n "${DEADLINE_MS:-}" ]] || {
+		printf '%s\n' "$TTL_MINUTES"
+		return
+	}
+	ms=$((DEADLINE_MS - $(now_ms)))
+	((ms > 60000)) || die "the run's deadline is less than a minute away: not making a new machine (the machines are still billed: run down)"
+	printf '%s\n' $(((ms + 59999) / 60000))
+}
+
+# replace_machine NAME NEW_NAME NEW_ID NEW_IP: NAME's line in machines.tsv
+# now names the new machine; role and region stay.
+replace_machine() {
+	awk -F'\t' -v OFS='\t' -v o="$1" -v n="$2" -v i="$3" -v a="$4" \
+		'NR > 1 && $1 == o { $1 = n; $2 = i; $3 = a } { print }' "$RUN_DIR/machines.tsv" >"$RUN_DIR/machines.tsv.new"
+	mv "$RUN_DIR/machines.tsv.new" "$RUN_DIR/machines.tsv"
 }
 
 # open_ufw: where ufw is active, let the run's ports through it. b3-0h

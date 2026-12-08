@@ -7,8 +7,9 @@
 # 0): the parameter filters on the old single `tag` field, which Vultr
 # deprecated in favour of `tags` and leaves empty. A machine belongs to run R
 # when its `tags` hold rotifer-loadtest-R, or its label is R-b<N> or R-w<N>
-# (the names `up` gives); nothing looser, so another run's machines and the
-# official nodes are never listed.
+# (the names `up` gives) or R-b<N>-r<K>, R-w<N>-r<K> (a machine install made
+# in place of one that never answered SSH); nothing looser, so another run's
+# machines and the official nodes are never listed.
 #
 # --region is a region id (e.g. fra), --type a plan (e.g. vc2-1c-1gb),
 # --image an os_id (a number from GET /v2/os), --ssh-key-ref an SSH key id.
@@ -208,6 +209,42 @@ provider_firewall() {
 	done <<<"$listed"
 }
 
+# provider_replace_firewall OLD_IP NEW_IP NEW_ID: install made the machine
+# NEW_ID at NEW_IP in place of the one at OLD_IP. In the run's firewall
+# group, NEW_IP takes OLD_IP's rule (deleted first: a group holds 50), and
+# the group is attached to NEW_ID, as up does for the others.
+provider_replace_firewall() {
+	local old="$1" new="$2" id="$3" ports="$PORT_FROM:$PORT_TO" resp group found rule missing
+	local billed="the machines are still billed: run down"
+	resp="$(vultr_find_group "rotifer-loadtest-$RUN_ID")" ||
+		die "vultr: listing the firewall groups failed, so $new cannot be let in ($billed)"
+	[[ -n "$resp" ]] || die "vultr: no firewall group rotifer-loadtest-$RUN_ID, so $new cannot be let in ($billed)"
+	group="$(jq -er '.firewall_group.id' <<<"$resp")" || die "vultr: no firewall group id ($billed)"
+	if [[ "$old" != "$new" ]]; then
+		found="$(vultr_find_rule "$group" "$old" "$ports")" ||
+			die "vultr: listing the firewall group's rules failed, so $old's rule cannot be moved to $new ($billed)"
+		if [[ -n "$found" ]]; then
+			rule="$(jq -er '.firewall_rule.id' <<<"$found")" || die "vultr: no id on $old's firewall rule ($billed)"
+			(cloud_api DELETE "$VULTR_API/firewalls/$group/rules/$rule" >/dev/null) ||
+				die "vultr: deleting $old's firewall rule failed ($billed)"
+		fi
+		vultr_add_rule "$group" "$new/32 tcp $ports" || die "vultr: adding the firewall rule $new/32 tcp $ports failed ($billed)"
+		# The group's list is the truth, as in provider_firewall (b3-1a).
+		missing="$(vultr_missing "$group" "$new/32 tcp $ports")" ||
+			die "vultr: listing the firewall group's rules failed, so the rule for $new cannot be checked ($billed)"
+		if [[ -n "$missing" ]]; then
+			log "vultr: the firewall group lacks the rule $new/32 tcp $ports just added; adding it again"
+			vultr_add_rule "$group" "$new/32 tcp $ports" || die "vultr: adding the firewall rule $new/32 tcp $ports again failed ($billed)"
+			missing="$(vultr_missing "$group" "$new/32 tcp $ports")" ||
+				die "vultr: listing the firewall group's rules failed, so the rule for $new cannot be checked ($billed)"
+			[[ -z "$missing" ]] || die "vultr: the firewall group still lacks the rule $new/32 tcp $ports after adding it again ($billed)"
+		fi
+	fi
+	(cloud_api PATCH "$VULTR_API/instances/$id" "$(jq -nc --arg g "$group" '{firewall_group_id: $g}')" >/dev/null) ||
+		die "vultr: attaching the firewall group to $new failed ($billed)"
+	log "vultr: firewall group: $new has the rule $old had, and the group is attached to it"
+}
+
 # Runs inside $(...), where bash does not apply set -e: every step that can
 # fail returns 1 itself, so a failed or unreadable page is never an empty list.
 provider_list() {
@@ -215,7 +252,7 @@ provider_list() {
 	all="$(vultr_all /instances instances)" || return 1
 	jq -r --arg tag "rotifer-loadtest-$1" --arg p "$1-" '
 		select(any((.tags // [])[]; . == $tag)
-			or (((.label // "") | startswith($p)) and ((.label // "")[($p | length):] | test("^[bw][0-9]+$"))))
+			or (((.label // "") | startswith($p)) and ((.label // "")[($p | length):] | test("^[bw][0-9]+(-r[0-9]+)?$"))))
 		| [.id, .label] | @tsv' <<<"$all" || {
 		log "vultr: GET /instances: an instance in the answer is not readable"
 		return 1

@@ -280,6 +280,8 @@ describe("cloud runs past up (fake ssh)", () => {
         "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/ssh.args\"",
         'rm -f "$FAKE_LOG/lock"',
         'cat >"$FAKE_LOG/ssh.$n.stdin"',
+        // FAKE_DEAD_RE: a machine whose address matches never answers, as 45.77.67.69 through the proxy (b3-1c, b3-1d).
+        'if [ -n "${FAKE_DEAD_RE:-}" ] && printf "%s\\n" "$*" | grep -qE "root@(${FAKE_DEAD_RE})( |$)"; then echo "Connection closed by UNKNOWN port 65535" >&2; exit 255; fi',
         // FAKE_TIMES: each call's start and end (ms) in ssh.N.time, to see which calls overlapped.
         'if [ -n "${FAKE_TIMES:-}" ]; then t_start=$(tm); trap \'echo "$t_start $(tm)" >"$FAKE_LOG/ssh.$n.time"\' EXIT; fi',
         // FAKE_SSH_DELAY: seconds every call takes, as through the run's proxy (b3-1b: 1.7 s median).
@@ -394,6 +396,202 @@ describe("cloud runs past up (fake ssh)", () => {
     expect(ports).toEqual(["ROTIFER_P2P_PORT=19000"]);
     // And the machine checks the edit took, instead of running on another port.
     expect(boot).toContain('grep -qx "ROTIFER_P2P_PORT=19000" /etc/rotifer/p2p.env');
+  });
+
+  // b3-1c and b3-1d (12-07): 45.77.67.69 never answered SSH through the
+  // run's proxy, in both runs (Vultr gave the same address), so install
+  // stopped and the whole run with it. install now deletes such a machine
+  // and makes another in its place, up to 2 times.
+  describe("install replaces a machine whose SSH never answers (T-252 b3-1c, b3-1d)", () => {
+    interface Inst { id: string; label: string; tags: string[]; main_ip: string; region: string; plan: string; user_data: string; firewall_group_id: string }
+    interface Rule { id: number; ip_type: string; action: string; protocol: string; port: string; subnet: string; subnet_size: number; source: string; notes: string }
+    const G = "fw-group-t1";
+    let instances: Inst[] = [];
+    let rules: Rule[] = [];
+    let addresses: string[] = []; // handed to new machines, in order
+    let created = 0;
+    let ruleId = 0;
+    let server: Server;
+    let api = "";
+
+    const rule = (subnet: string, port: string): Rule => ({
+      id: ++ruleId, ip_type: "v4", action: "accept", protocol: "tcp", port, subnet, subnet_size: 32, source: "", notes: "",
+    });
+    const machine = (id: string, label: string, ip: string, region: string): Inst => ({
+      id, label, tags: ["rotifer-loadtest-t1"], main_ip: ip, region, plan: "vc2-1c-1gb", user_data: "", firewall_group_id: G,
+    });
+    function reset(next: string[]) {
+      instances = [machine("id-b1", "t1-b1", "198.51.100.1", "fra"), machine("id-w1", "t1-w1", "198.51.100.2", "ams")];
+      rules = [rule("198.51.100.1", "19000:19200"), rule("198.51.100.2", "19000:19200"), rule("203.0.113.7", "22")];
+      addresses = [...next];
+      created = 0;
+    }
+
+    beforeAll(async () => {
+      server = createServer((req, res) => {
+        let raw = "";
+        req.on("data", (d) => (raw += d));
+        req.on("end", () => {
+          const u = new URL(req.url ?? "/", "http://x");
+          const m = req.method ?? "GET";
+          const send = (code: number, body?: unknown) => {
+            if (body === undefined) {
+              res.writeHead(code);
+              res.end();
+            } else {
+              res.writeHead(code, { "content-type": "application/json" });
+              res.end(JSON.stringify(body));
+            }
+          };
+          const meta = (n: number) => ({ total: n, links: { next: "", prev: "" } });
+          const one = u.pathname.match(/^\/instances\/([^/]+)$/);
+          const oneRule = u.pathname.match(new RegExp(`^/firewalls/${G}/rules/(\\d+)$`));
+          if (m === "GET" && u.pathname === "/instances") send(200, { instances, meta: meta(instances.length) });
+          else if (m === "GET" && one) {
+            const i = instances.find((x) => x.id === one[1]);
+            if (i) send(200, { instance: i });
+            else send(404, { error: "Invalid instance-id.", status: 404 });
+          } else if (m === "POST" && u.pathname === "/instances") {
+            const b = JSON.parse(raw);
+            const ip = addresses.shift() ?? "198.51.100.250";
+            const i: Inst = { id: `new-${++created}`, label: b.label, tags: b.tags, main_ip: ip, region: b.region, plan: b.plan, user_data: b.user_data, firewall_group_id: "" };
+            instances.push(i);
+            send(202, { instance: { ...i, main_ip: "0.0.0.0" } });
+          } else if (m === "DELETE" && one) {
+            const n = instances.length;
+            instances = instances.filter((x) => x.id !== one[1]);
+            send(instances.length < n ? 204 : 404, instances.length < n ? undefined : { error: "Invalid instance-id.", status: 404 });
+          } else if (m === "PATCH" && one) {
+            const i = instances.find((x) => x.id === one[1]);
+            if (i) i.firewall_group_id = JSON.parse(raw).firewall_group_id;
+            send(i ? 204 : 404, i ? undefined : { error: "Invalid instance-id.", status: 404 });
+          } else if (m === "GET" && u.pathname === "/firewalls") {
+            send(200, { firewall_groups: [{ id: G, description: "rotifer-loadtest-t1" }], meta: meta(1) });
+          } else if (m === "GET" && u.pathname === `/firewalls/${G}/rules`) send(200, { firewall_rules: rules, meta: meta(rules.length) });
+          else if (m === "POST" && u.pathname === `/firewalls/${G}/rules`) {
+            const b = JSON.parse(raw);
+            const r = rule(b.subnet, b.port);
+            rules.push(r);
+            send(201, { firewall_rule: r });
+          } else if (m === "DELETE" && oneRule) {
+            rules = rules.filter((r) => r.id !== Number(oneRule[1]));
+            send(204);
+          } else send(204);
+        });
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+      api = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    });
+    afterAll(() => new Promise<void>((r) => server.close(() => r())));
+
+    /** loadtest.sh, not blocking: the fake API answers from this process. */
+    const shAsync = (args: string[], env: Record<string, string>) =>
+      new Promise<{ code: number; out: string; err: string }>((resolve) => {
+        const child = spawn("bash", [join(DIR, "loadtest.sh"), ...args], { env: { ...process.env, ...env } });
+        let out = "";
+        let err = "";
+        child.stdout.on("data", (d) => (out += d));
+        child.stderr.on("data", (d) => (err += d));
+        const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          resolve({ code: code ?? -1, out, err });
+        });
+      });
+
+    /** cloudRun on the fake API, with machines at the addresses DEAD matches never answering SSH. */
+    function deadRun(tag: string, dead: string) {
+      const c = cloudRun(tag, `TYPE=vc2-1c-1gb\nDEADLINE_MS=${Date.now() + 20 * 60_000}\n`);
+      const token = join(ROOT, "vultr-token-reroll");
+      writeFileSync(token, "dummy-not-a-token\n");
+      chmodSync(token, 0o600);
+      const env = {
+        ...c.env, LOADTEST_TOKEN_FILE: token, VULTR_API: api, LOADTEST_API_RETRY_SECONDS: "0.05",
+        LOADTEST_SSH_WAIT_SECONDS: "2", FAKE_DEAD_RE: dead,
+      };
+      return { ...c, env };
+    }
+    const keys = () => rules.map((r) => `${r.subnet}/${r.subnet_size} ${r.protocol} ${r.port}`).sort();
+    /** The addresses install scripts (not the SSH waits) went to. */
+    const installedOn = (log: string) =>
+      lines(join(log, "ssh.args"))
+        .map((a, i) => [a, readFileSync(join(log, `ssh.${i + 1}.stdin`), "utf-8")] as const)
+        .filter(([, s]) => s.includes("apt-get install"))
+        .map(([a]) => a.match(/root@(\S+)/)?.[1]);
+
+    it("a worker that never answers is replaced; the same address again is replaced at once; install goes on", async () => {
+      reset(["198.51.100.2", "198.51.100.3"]);
+      const { dir, log, env } = deadRun("reroll-worker", "198\\.51\\.100\\.2");
+      const r = await shAsync(install(dir), env);
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain("install: done on every machine");
+      expect(r.err).toContain("t1-w1 (198.51.100.2): SSH did not answer within 2 s: Connection closed by UNKNOWN port 65535; replacing it with t1-w1-r1 (1 of 2)");
+      expect(r.err).toContain("created t1-w1-r1 (worker, ams) at 198.51.100.2 in place of t1-w1 (198.51.100.2)");
+      expect(r.err).toContain("t1-w1-r1 (198.51.100.2): it got 198.51.100.2 again, which did not answer; replacing it with t1-w1-r2 (2 of 2)");
+      expect(r.err).toContain("created t1-w1-r2 (worker, ams) at 198.51.100.3 in place of t1-w1-r1 (198.51.100.2)");
+      expect(r.err).toContain("t1-w1-r2 (198.51.100.3): SSH answered after");
+      // machines.tsv names the machine that answered, in the old one's place.
+      expect(lines(join(dir, "machines.tsv"))).toEqual([
+        "name\tid\tip\trole\tregion", "t1-b1\tid-b1\t198.51.100.1\tbootstrap\tfra", "t1-w1-r2\tnew-2\t198.51.100.3\tworker\tams",
+      ]);
+      // The two that did not answer are deleted; the new one has the run's tag, region, type and firewall group.
+      expect(instances.map((i) => i.id)).toEqual(["id-b1", "new-2"]);
+      const w = instances[1];
+      expect([w.label, w.region, w.plan, w.firewall_group_id, w.tags]).toEqual(["t1-w1-r2", "ams", "vc2-1c-1gb", G, ["rotifer-loadtest-t1"]]);
+      // It powers off at the run's deadline (20 minutes away), not 30 minutes after it was made.
+      expect(Buffer.from(w.user_data, "base64").toString()).toMatch(/shutdown, -h, "\+(20|21)"/);
+      expect(keys()).toEqual(["198.51.100.1/32 tcp 19000:19200", "198.51.100.3/32 tcp 19000:19200", "203.0.113.7/32 tcp 22"]);
+      // Nothing was installed on the address that did not answer.
+      expect(installedOn(log)).toEqual(["198.51.100.1", "198.51.100.3"]);
+      const down = await shAsync(["down", "--run-dir", dir], env);
+      expect(down.code, down.err).toBe(0);
+      expect(down.out).toContain("machines still billed for run t1: 0");
+      expect(instances).toEqual([]);
+    }, 60_000);
+
+    it("a bootstrap machine that never answers is replaced, and installs with its new address", async () => {
+      reset(["198.51.100.5"]);
+      const { dir, log, env } = deadRun("reroll-boot", "198\\.51\\.100\\.1");
+      const r = await shAsync(install(dir), env);
+      expect(r.code, r.err).toBe(0);
+      expect(r.err).toContain("created t1-b1-r1 (bootstrap, fra) at 198.51.100.5 in place of t1-b1 (198.51.100.1)");
+      expect(lines(join(dir, "machines.tsv"))[1]).toBe("t1-b1-r1\tnew-1\t198.51.100.5\tbootstrap\tfra");
+      const boot = scripts(log).find((x) => x.includes("deploy/p2p-server"));
+      expect(boot).toContain("ROTIFER_P2P_PUBLIC_IP=198.51.100.5");
+      expect(keys()).toEqual(["198.51.100.2/32 tcp 19000:19200", "198.51.100.5/32 tcp 19000:19200", "203.0.113.7/32 tcp 22"]);
+      const down = await shAsync(["down", "--run-dir", dir], env);
+      expect(down.out).toContain("machines still billed for run t1: 0");
+    }, 60_000);
+
+    it("stops after 2 replacements that do not answer either, naming every address, and down leaves 0 billed", async () => {
+      reset(["198.51.100.3", "198.51.100.4"]);
+      const { dir, log, env } = deadRun("reroll-fail", "198\\.51\\.100\\.[234]");
+      const r = await shAsync(install(dir), env);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain(
+        "t1-w1-r2 (198.51.100.4): SSH did not answer within 2 s: Connection closed by UNKNOWN port 65535. Replaced 2 times already; " +
+          "addresses that did not answer: 198.51.100.2, 198.51.100.3, 198.51.100.4. Not going on (the machines are still billed: run down)",
+      );
+      expect(r.out).not.toContain("install: done");
+      expect(installedOn(log)).toEqual([]);
+      expect(instances.map((i) => i.id)).toEqual(["id-b1", "new-2"]);
+      expect(lines(join(dir, "machines.tsv"))[2]).toBe("t1-w1-r2\tnew-2\t198.51.100.4\tworker\tams");
+      const down = await shAsync(["down", "--run-dir", dir], env);
+      expect(down.code, down.err).toBe(0);
+      expect(down.out).toContain("machines still billed for run t1: 0");
+      expect(instances).toEqual([]);
+      const count = await shAsync(["count", "--run-dir", dir], env);
+      expect(count.out.trim()).toBe("0");
+    }, 60_000);
+
+    it("lists a replacement by its label too, when the run's tag is missing (as on 11-30), so down deletes it", async () => {
+      reset([]);
+      instances = [{ ...machine("new-9", "t1-w1-r2", "198.51.100.9", "ams"), tags: [] }, machine("x", "t1-w1-old", "198.51.100.8", "ams")];
+      instances[1].tags = [];
+      const { dir, env } = deadRun("reroll-label", "none");
+      const count = await shAsync(["count", "--run-dir", dir], env);
+      expect(count.out.trim()).toBe("1");
+    }, 60_000);
   });
 
   // b3-0f (12-06): the bootstrap machine's per-IP limit (30 new connections

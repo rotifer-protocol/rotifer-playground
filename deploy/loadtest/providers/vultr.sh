@@ -64,15 +64,17 @@ vultr_all() {
 	fi
 }
 
-# vultr_post URL JSON FIND ARGS...: POST once; when there was no answer, run
-# FIND ARGS (prints the object, shaped as the create answer, if it exists)
-# and post again only if it is not there. A machine is never created twice.
+# vultr_post URL JSON FIND ARGS...: POST once; when there was no answer (or
+# HTTP 429 or 5xx), run FIND ARGS (prints the object, shaped as the create
+# answer, if it exists) and post again only if it is not there. A machine is
+# never created twice. Up to LOADTEST_API_TRIES (4) posts, waiting
+# LOADTEST_API_RETRY_SECONDS (3), doubling.
 vultr_post() {
 	local url="$1" body="$2" find="$3" resp rc found try=1 tries wait where
 	shift 3
 	where="vultr: POST ${url#"$VULTR_API"}"
 	tries="${LOADTEST_API_TRIES:-4}"
-	wait="${LOADTEST_API_RETRY_SECONDS:-2}"
+	wait="${LOADTEST_API_RETRY_SECONDS:-3}"
 	while :; do
 		rc=0
 		resp="$(cloud_api POST "$url" "$body")" || rc=$?

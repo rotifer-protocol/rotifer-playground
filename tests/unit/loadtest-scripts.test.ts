@@ -508,6 +508,8 @@ describe("cloud runs past up (fake ssh)", () => {
       const env = {
         ...c.env, LOADTEST_TOKEN_FILE: token, VULTR_API: api, LOADTEST_API_RETRY_SECONDS: "0.05",
         LOADTEST_SSH_WAIT_SECONDS: "2", FAKE_DEAD_RE: dead,
+        // down calls the dead machine too: every call there is tried again (cloud_retry), quickly here.
+        LOADTEST_SSH_RETRY_WAIT: "0.05",
       };
       return { ...c, env };
     }

@@ -94,9 +94,17 @@ For Hetzner: `--provider hetzner`, its token file, `--regions fsn1,hel1
 and `--max-machines` (below).
 
 `install` first waits until every machine answers SSH: a new machine has its
-address before its sshd is up. It tries every 5 s for up to 10 minutes
-(`LOADTEST_SSH_WAIT_SECONDS`, `LOADTEST_SSH_RETRY_SECONDS`), then stops
-naming the machine and SSH's last error. SSH keeps the machines' host keys
+address before its sshd is up. It tries every 5 s for up to 5 minutes a
+machine (`LOADTEST_SSH_WAIT_SECONDS`, `LOADTEST_SSH_RETRY_SECONDS`; 5 minutes
+is an estimate, and install logs how long each machine took). On Vultr, a
+machine that has not answered by then is deleted and a new one made in its
+place: same role, region and type, named `NAME-r1` (then `-r2`), with the
+run's tag, its address in the firewall group instead of the old one, and its
+line in `machines.tsv`; a new machine at an address that already failed is
+replaced at once (b3-1c, b3-1d: one address never answered through the
+proxy, and Vultr gave it to both runs). After 2 replacements, or on Hetzner
+at once, install stops, naming the machine, every address that did not
+answer and SSH's last error; `down` deletes every machine made on the way. SSH keeps the machines' host keys
 in the run's own `known_hosts`, never in `~/.ssh/known_hosts`: providers hand
 a deleted machine's address to the next new one, with a new key. Each
 machine gets one SSH connection, reused by every call for 2 minutes after
@@ -314,7 +322,9 @@ top of `providers/local.sh` (`provider_check`, `provider_create`,
 `provider_firewall`, `provider_list`, `provider_delete`, `provider_cleanup`,
 `provider_wait_ready`, `provider_exec`, `provider_fetch`). `provider_list` must find every billed
 machine of a run by its label or tag alone, so `down` can delete them even
-when `machines.tsv` is lost.
+when `machines.tsv` is lost. Optional: `provider_replace_firewall OLD_IP
+NEW_IP NEW_ID` (Vultr has it); with it, `install` replaces a machine whose
+SSH never answers.
 
 Tests: `tests/unit/loadtest-analyze.test.ts` (hand-made records in, numbers
 out) and `tests/unit/loadtest-scripts.test.ts` (flags, the token check, and

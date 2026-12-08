@@ -15,6 +15,9 @@
 #   provider_exec IPV4 NAME SCRIPT       run SCRIPT (bash) on the machine
 #   provider_fetch IPV4 NAME REMOTE_DIR LOCAL_DIR
 #                                        copy REMOTE_DIR from the machine into LOCAL_DIR
+# Optional (vultr.sh): with it, install replaces a machine whose SSH never answers:
+#   provider_replace_firewall OLD_IP NEW_IP NEW_ID
+#                                        give NEW_IP the firewall rule OLD_IP had; attach the group to NEW_ID
 
 PROVIDER_BILLED=0
 

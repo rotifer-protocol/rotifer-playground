@@ -8,7 +8,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
@@ -188,6 +188,97 @@ describe("loadtest scripts", () => {
 });
 
 /**
+ * T-252 b3-1f: fetch packs each machine's results (zstd, or gzip) and unpacks
+ * them here. What analyze.mts makes of them must not change: a fixed small
+ * sample on two local "machines", fetched three ways, gives the same files and
+ * the same report, byte for byte.
+ */
+describe("fetch: packed results analyze the same as unpacked ones (T-252 b3-1f)", () => {
+  const G1 = `v2:${"1".repeat(64)}`;
+  const G2 = `v2:${"2".repeat(64)}`;
+  const j = (xs: object[]) => xs.map((x) => JSON.stringify(x) + "\n").join("");
+  /** Each sample repeats its node's whole list, as the real received.jsonl does. */
+  function sample(m: string, peer: string, skew: number): Record<string, string> {
+    const got = [{ geneId: G1, publisher: "PA", receivedAtMs: 10_300 + skew }];
+    return {
+      "received.jsonl": j([1, 2, 3, 4, 5, 6].map((k) => ({
+        machine: m, node: 1, peerId: peer, t: k * 5_000 + skew, ok: true, announcements: k < 3 ? [] : k < 5 ? got : [...got, { geneId: G2, publisher: "PB", receivedAtMs: 21_000 + skew }],
+      }))),
+      "status.jsonl": j([0, 3_600_000].map((t, i) => ({
+        machine: m, node: 1, t, ok: true, rssKb: 20_480 + i * 1024, cpuSeconds: i * 30, connections: { inbound: 3, outbound: 4 },
+        p2pMemory: { totalBytes: 2_097_152 + i * 1024, messageCache: { gossipBytesEstimate: 1024 } },
+      }))),
+      "host.jsonl": j([{ machine: m, t: 0, rxBytes: 0, txBytes: 0, nodes: 1 }, { machine: m, t: 10_000, rxBytes: 51_200, txBytes: 40_960, nodes: 1 }]),
+      "published.jsonl": m.endsWith("w1")
+        ? j([{ machine: m, node: 1, peerId: peer, gene: "g1", geneId: G1, publishedAtMs: 10_000 }])
+        : j([{ machine: m, node: 1, peerId: peer, gene: "g2", geneId: G2, publishedAtMs: 20_000 }]),
+      "search.jsonl": j([{ machine: m, node: 1, geneId: m.endsWith("w1") ? G2 : G1, latencyMs: 700, found: true }]),
+    };
+  }
+  /** Every file under DIR but diag/ (its firewall.txt carries the time it was written), with its bytes. */
+  function tree(dir: string, base = dir): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name);
+      if (e.isDirectory()) {
+        if (e.name !== "diag") Object.assign(out, tree(p, base));
+      } else out[p.slice(base.length + 1)] = readFileSync(p).toString("base64");
+    }
+    return out;
+  }
+
+  it("zstd, gzip and unpacked fetches give the same files and the same analyze report, byte for byte", () => {
+    const run = join(ROOT, "pack-local");
+    rmSync(run, { recursive: true, force: true });
+    mkdirSync(run, { recursive: true });
+    writeFileSync(join(run, "run.env"), "PROVIDER=local\nRUN_ID=pk\n");
+    writeFileSync(
+      join(run, "machines.tsv"),
+      "name\tid\tip\trole\tregion\npk-b1\tlocal-pk-b1\t127.0.0.1\tbootstrap\tlocal\n" +
+        "pk-w1\tlocal-pk-w1\t127.0.0.1\tworker\tlocal\npk-w2\tlocal-pk-w2\t127.0.0.1\tworker\tlocal\n",
+    );
+    mkdirSync(join(run, "machines", "pk-b1"), { recursive: true });
+    for (const [m, peer, skew] of [["pk-w1", "PA", 0], ["pk-w2", "PB", 1_000]] as const) {
+      const out = join(run, "machines", m, "lt-out");
+      mkdirSync(out, { recursive: true });
+      for (const [f, body] of Object.entries(sample(m, peer, skew))) writeFileSync(join(out, f), body);
+    }
+    writeFileSync(join(run, "clocks.jsonl"), j([{ machine: "pk-w1", offsetMs: 0 }, { machine: "pk-w2", offsetMs: 1_000 }]));
+    const hasZstd = spawnSync("bash", ["-c", "command -v zstd"]).status === 0;
+    const ways: Array<[string, Record<string, string>, string]> = [
+      ["unpacked", { LOADTEST_FETCH_PACK: "0" }, "unpacked: "],
+      ["gzip", { LOADTEST_FETCH_KIND: "gz" }, "packed (gz)"],
+      ...(hasZstd ? [["zstd", {}, "packed (zst)"] as [string, Record<string, string>, string]] : []),
+    ];
+    const trees: Record<string, Record<string, string>> = {};
+    const reports: Record<string, string> = {};
+    for (const [way, env, says] of ways) {
+      rmSync(join(run, "results"), { recursive: true, force: true });
+      const r = sh("loadtest.sh", ["fetch", "--run-dir", run], env);
+      expect(r.code, `${way}: ${r.err}`).toBe(0);
+      expect(r.err, way).toMatch(new RegExp(`fetched pk-w1 in [0-9.]+ s(: [0-9.]+ MB )?[,:]? ?${says.replace(/[()]/g, "\\$&")}`));
+      expect(r.err, way).toContain("fetch: 3 of 3 machine(s) fetched");
+      const copy = join(ROOT, `pack-local-${way}`);
+      rmSync(copy, { recursive: true, force: true });
+      cpSync(join(run, "results"), copy, { recursive: true });
+      trees[way] = tree(copy);
+      const a = spawnSync("node", [join(DIR, "analyze.mts"), "--results", copy, "--out", join(copy, "report")], { encoding: "utf-8" });
+      expect(a.status, `${way}: ${a.stderr}`).toBe(0);
+      reports[way] = readFileSync(join(copy, "report", "report.json"), "utf-8") + readFileSync(join(copy, "report", "report.md"), "utf-8");
+      delete trees[way]["report/report.json"];
+      delete trees[way]["report/report.md"];
+    }
+    // The sample is what analyze reads: both workers' five files and the clocks.
+    expect(Object.keys(trees.unpacked).filter((f) => f.endsWith(".jsonl")).length).toBe(11);
+    expect(reports.unpacked).toContain("Broadcast");
+    for (const [way] of ways.slice(1)) {
+      expect(trees[way], `${way}: the same files as unpacked`).toEqual(trees.unpacked);
+      expect(reports[way], `${way}: the same report as unpacked`).toBe(reports.unpacked);
+    }
+  }, 60_000);
+});
+
+/**
  * `down` and `count` are what tells you nothing is billed any more. When the
  * cloud API cannot answer, the count is unknown: they must fail, name the
  * provider and the step, and never print 0. A fake API on loopback plays each
@@ -324,6 +415,11 @@ describe("cloud runs past up (fake ssh)", () => {
         // `run` asks a worker how many nodes it started (FAKE_NODES) and an announced gene's id.
         'if grep -qF "END { print NR - 1 }" "$FAKE_LOG/ssh.$n.stdin"; then echo "${FAKE_NODES:-10}"; fi',
         `if grep -qF "select(.gene ==" "$FAKE_LOG/ssh.$n.stdin"; then echo "v2:${"a".repeat(64)}"; fi`,
+        // fetch's pack step (T-252 b3-1f): says it made a gzip'd tar of 3 MB from 200 MB; FAKE_PACK_FAIL fails it.
+        'if grep -q "^# loadtest pack" "$FAKE_LOG/ssh.$n.stdin"; then',
+        '  if [ -n "${FAKE_PACK_FAIL:-}" ]; then echo "tar: failed" >&2; exit 1; fi',
+        '  echo "packed gz 3145728 204800"',
+        'fi',
         "exit 0",
         "",
       ].join("\n"),
@@ -335,11 +431,25 @@ describe("cloud runs past up (fake ssh)", () => {
         "#!/bin/bash",
         "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/scp.args\"",
         // FAKE_SCP_DROPS: the first N calls drop their connection (scp exits 255 then too).
-        'n=$(( $(cat "$FAKE_LOG/scp.n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$FAKE_LOG/scp.n"',
+        // fetch runs scp for several machines at once: the counter under the same lock as ssh's.
+        'lock() { until (set -C; : >"$FAKE_LOG/lock") 2>/dev/null; do sleep 0.01; done; }',
+        'lock; n=$(( $(cat "$FAKE_LOG/scp.n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$FAKE_LOG/scp.n"; rm -f "$FAKE_LOG/lock"',
         'if (( n <= ${FAKE_SCP_DROPS:-0} )); then echo "scp: Connection closed" >&2; exit 255; fi',
         'if [ -n "${FAKE_DROP_RATE:-}" ] && (( $(printf "scp-%s-%s" "${FAKE_SEED:-1}" "$n" | cksum | cut -d" " -f1) % 100 < FAKE_DROP_RATE )); then',
         '  echo "scp: Connection closed" >&2; exit 255',
         'fi',
+        'ip=$(printf "%s\\n" "$*" | grep -oE "root@[0-9.]+" | head -1 | cut -d@ -f2)',
+        // FAKE_SCP_DEAD_RE: every scp to a matching address drops; FAKE_SCP_SLOW_RE: one to it takes
+        // FAKE_SCP_SLOW_SECONDS; FAKE_SCP_SECONDS: every scp takes that long. scp.pids: who ran.
+        'if [ -n "${FAKE_SCP_DEAD_RE:-}" ] && printf "%s\\n" "$ip" | grep -qE "^(${FAKE_SCP_DEAD_RE})$"; then echo "scp: Connection closed" >&2; exit 255; fi',
+        'echo $$ >>"$FAKE_LOG/scp.pids"',
+        'if [ -n "${FAKE_SCP_SECONDS:-}" ]; then sleep "$FAKE_SCP_SECONDS"; fi',
+        'if [ -n "${FAKE_SCP_SLOW_RE:-}" ] && printf "%s\\n" "$ip" | grep -qE "^(${FAKE_SCP_SLOW_RE})$"; then sleep "${FAKE_SCP_SLOW_SECONDS:-60}"; fi',
+        // fetch's packed results: a real gzip'd tar of one line naming the address, into the destination.
+        'case "$*" in *"/lt-pack/."*)',
+        '  dst="${@: -1}"; t=$(mktemp -d); printf "{\\"from\\":\\"%s\\"}\\n" "$ip" >"$t/received.jsonl"',
+        '  tar -C "$t" -cf - . | gzip >"$dst/out.tar.gz"; rm -rf "$t";;',
+        'esac',
         "exit 0",
         "",
       ].join("\n"),
@@ -475,12 +585,111 @@ describe("cloud runs past up (fake ssh)", () => {
 
     it("fetch gets every machine's results when scp's connection drops twice", () => {
       const { dir, log, env } = cloudRun("scp-drop");
-      const r = sh("loadtest.sh", ["fetch", "--run-dir", dir], { ...env, ...quick, FAKE_SCP_DROPS: "2" });
+      // One machine at a time, so which call drops is fixed (fetch runs them at once since b3-1f).
+      const r = sh("loadtest.sh", ["fetch", "--run-dir", dir], { ...env, ...quick, FAKE_SCP_DROPS: "2", LOADTEST_FETCH_JOBS: "1" });
       expect(r.code, r.err).toBe(0);
       expect(r.err).not.toContain("fetch failed");
       expect(r.err).toContain("t1-b1 (198.51.100.1): scp exited 255 (scp: Connection closed); trying again in 0.05 s (try 2 of 4)");
       const fetched = lines(join(log, "scp.args")).map((a) => a.match(/root@([^:]+):/)?.[1]);
       expect(fetched).toEqual(["198.51.100.1", "198.51.100.1", "198.51.100.1", "198.51.100.2"]);
+    });
+  });
+
+  // b3-1f (12-08): down fetched each worker's 190 MB one machine after
+  // another, about 7 minutes each through the proxy: 56 minutes, the machines
+  // billed all the while. A 300-node run would hold 3 to 4 times as much and
+  // run into the deadline. Now each machine packs its results, and the
+  // machines are fetched at once, stopping before the deadline.
+  describe("fetch packs each machine's results and fetches the machines at once (T-252 b3-1f)", () => {
+    const quick = { LOADTEST_SSH_RETRY_WAIT: "0.05" };
+    /** cloudRun with one bootstrap machine and N workers, t1-wI at 198.51.100.(I+1). */
+    function wideRun(tag: string, workers: number, extraEnv = "") {
+      const r = cloudRun(tag, extraEnv);
+      const rows = ["name\tid\tip\trole\tregion", "t1-b1\tid-b1\t198.51.100.1\tbootstrap\tfra"];
+      for (let i = 1; i <= workers; i++) rows.push(`t1-w${i}\tid-w${i}\t198.51.100.${i + 1}\tworker\tams`);
+      writeFileSync(join(r.dir, "machines.tsv"), rows.join("\n") + "\n");
+      return r;
+    }
+    const fetched = (dir: string, m: string) => {
+      const f = join(dir, "results", m, "received.jsonl");
+      return existsSync(f) ? readFileSync(f, "utf-8") : "";
+    };
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    it("fetches the machines at once, each packed, logging its seconds and size", () => {
+      const { dir, log, env } = wideRun("par", 3);
+      const t0 = Date.now();
+      const r = sh("loadtest.sh", ["fetch", "--run-dir", dir], { ...env, ...quick, FAKE_SCP_SECONDS: "3" });
+      const secs = (Date.now() - t0) / 1000;
+      expect(r.code, r.err).toBe(0);
+      // One after another, 4 machines of 3 s each would take 12 s.
+      expect(secs, "4 machines of 3 s each, at once").toBeLessThan(9);
+      ["t1-b1", "t1-w1", "t1-w2", "t1-w3"].forEach((m, i) => {
+        expect(r.err).toMatch(new RegExp(`fetched ${m} in [0-9.]+ s: 3\\.0 MB packed \\(gz\\), 200\\.0 MB unpacked`));
+        expect(fetched(dir, m), `${m} unpacked from its own archive`).toBe(`{"from":"198.51.100.${i + 1}"}\n`);
+      });
+      // Only the packed archive went over scp, never the results as they are.
+      expect(lines(join(log, "scp.args")).every((a) => a.includes(":/root/lt-pack/.")), "scp fetched lt-pack only").toBe(true);
+      expect(r.err).toContain("fetch: 4 machine(s) packed, 12.0 MB in all; about 7 s at 450 KB/s a connection, 8 at once (estimates); no deadline");
+      expect(r.err).toMatch(/fetch: 4 of 4 machine\(s\) fetched in [0-9.]+ s\n/);
+    }, 60_000);
+
+    it("a machine whose scp keeps dropping is named at the end; the others are fetched", () => {
+      const { dir, env } = wideRun("one-dead", 3);
+      const r = sh("loadtest.sh", ["fetch", "--run-dir", dir], { ...env, ...quick, FAKE_SCP_DEAD_RE: "198\\.51\\.100\\.3" });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("t1-w2 (198.51.100.3): scp exited 255 on try 4 of 4");
+      expect(r.err).toContain("fetch failed on t1-w2");
+      expect(r.err).toMatch(/fetch: 3 of 4 machine\(s\) fetched in [0-9.]+ s; not fetched: t1-w2 \(failed\)\n/);
+      for (const m of ["t1-b1", "t1-w1", "t1-w3"]) expect(fetched(dir, m), m).toContain('"from"');
+      expect(fetched(dir, "t1-w2")).toBe("");
+      expect(r.out).toContain("fetch: results in");
+    });
+
+    it("fetches a machine's results unpacked when packing them fails there", () => {
+      const { dir, log, env } = wideRun("pack-fails", 1);
+      const r = sh("loadtest.sh", ["fetch", "--run-dir", dir], { ...env, ...quick, FAKE_PACK_FAIL: "1" });
+      expect(r.code, r.err).toBe(0);
+      expect(r.err).toContain("t1-w1: packing the results failed; fetching them unpacked");
+      expect(r.err).toMatch(/fetched t1-w1 in [0-9.]+ s, unpacked: /);
+      expect(lines(join(log, "scp.args")).every((a) => a.includes(":/root/lt-out/.")), "scp fetched lt-out").toBe(true);
+    });
+
+    it("stops before the machines' deadline less the margin, so down deletes them on time, and names what it left", () => {
+      // The deadline 126 s away, the margin 120 s: fetch has about 6 s.
+      const { dir, log, env } = wideRun("late", 2, `DEADLINE_MS=${Date.now() + 126_000}\n`);
+      const t0 = Date.now();
+      const r = sh("loadtest.sh", ["fetch", "--run-dir", dir], {
+        ...env, ...quick, FAKE_SCP_SLOW_RE: "198\\.51\\.100\\.3", FAKE_SCP_SLOW_SECONDS: "60",
+      });
+      const secs = (Date.now() - t0) / 1000;
+      expect(r.code).toBe(1);
+      expect(secs, "stopped near the stop line, not after the slow scp's 60 s").toBeLessThan(20);
+      expect(r.err).toMatch(/fetch: 3 machine\(s\) packed, 9\.0 MB in all; about 7 s at 450 KB\/s a connection, 8 at once \(estimates\); [0-9]+ s left before the machines' deadline less 120 s/);
+      expect(r.err).toContain("fetch: that may not finish in time: what is not fetched 120 s before the deadline is left, so the machines can be deleted on time");
+      expect(r.err).toMatch(/not fetched: t1-w2 \(stopped: the machines' deadline less 120 s\)\n/);
+      expect(fetched(dir, "t1-w1")).toContain('"from"');
+      // No scp is left running.
+      for (const pid of lines(join(log, "scp.pids")).map(Number)) expect(alive(pid), `scp ${pid}`).toBe(false);
+    }, 60_000);
+
+    it("past the machines' deadline less the margin, fetches nothing and says so", () => {
+      const { dir, log, env } = wideRun("too-late", 2, `DEADLINE_MS=${Date.now() + 60_000}\n`);
+      const t0 = Date.now();
+      const r = sh("loadtest.sh", ["fetch", "--run-dir", dir], { ...env, ...quick });
+      expect(r.code).toBe(1);
+      expect((Date.now() - t0) / 1000).toBeLessThan(5);
+      expect(r.err).toContain("fetch: past the machines' deadline less 120 s: nothing fetched, so the machines can be deleted on time");
+      expect(r.err).toContain("not fetched: t1-b1 (stopped: the machines' deadline less 120 s) t1-w1 (stopped: the machines' deadline less 120 s) t1-w2 (stopped: the machines' deadline less 120 s)");
+      expect(existsSync(join(log, "scp.args")), "no scp").toBe(false);
+      expect(existsSync(join(log, "ssh.args")), "no ssh").toBe(false);
     });
   });
 

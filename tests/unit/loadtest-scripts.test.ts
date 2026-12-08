@@ -280,6 +280,17 @@ describe("cloud runs past up (fake ssh)", () => {
         "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/ssh.args\"",
         'rm -f "$FAKE_LOG/lock"',
         'cat >"$FAKE_LOG/ssh.$n.stdin"',
+        // FAKE_DROP_ON: the first FAKE_DROP_TIMES calls (all, if unset) whose script contains it drop their
+        // connection (exit 255), as w3's ufw step did in b3-1e.
+        'if [ -n "${FAKE_DROP_ON:-}" ] && grep -qF -- "$FAKE_DROP_ON" "$FAKE_LOG/ssh.$n.stdin"; then',
+        '  lock; d=$(( $(cat "$FAKE_LOG/drops" 2>/dev/null || echo 0) + 1 )); echo "$d" >"$FAKE_LOG/drops"; rm -f "$FAKE_LOG/lock"',
+        '  if (( d <= ${FAKE_DROP_TIMES:-1000000} )); then echo "Connection closed by UNKNOWN port 65535" >&2; exit 255; fi',
+        'fi',
+        // FAKE_DROP_RATE (percent): a call drops (exit 255) when a hash of FAKE_SEED and its number falls under
+        // the rate: the same calls drop on every run with the same seed (12-07: about 1 in 9 through the proxy).
+        'if [ -n "${FAKE_DROP_RATE:-}" ] && (( $(printf "ssh-%s-%s" "${FAKE_SEED:-1}" "$n" | cksum | cut -d" " -f1) % 100 < FAKE_DROP_RATE )); then',
+        '  echo "Connection closed by UNKNOWN port 65535" >&2; exit 255',
+        'fi',
         // FAKE_DEAD_RE: a machine whose address matches never answers, as 45.77.67.69 through the proxy (b3-1c, b3-1d).
         'if [ -n "${FAKE_DEAD_RE:-}" ] && printf "%s\\n" "$*" | grep -qE "root@(${FAKE_DEAD_RE})( |$)"; then echo "Connection closed by UNKNOWN port 65535" >&2; exit 255; fi',
         // FAKE_TIMES: each call's start and end (ms) in ssh.N.time, to see which calls overlapped.
@@ -318,7 +329,21 @@ describe("cloud runs past up (fake ssh)", () => {
       ].join("\n"),
     );
     writeFileSync(join(BIN, "ruleset-default"), ROTIFER_TABLE);
-    writeFileSync(join(BIN, "scp"), ["#!/bin/bash", "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/scp.args\"", "exit 0", ""].join("\n"));
+    writeFileSync(
+      join(BIN, "scp"),
+      [
+        "#!/bin/bash",
+        "printf '%s\\n' \"$*\" >>\"$FAKE_LOG/scp.args\"",
+        // FAKE_SCP_DROPS: the first N calls drop their connection (scp exits 255 then too).
+        'n=$(( $(cat "$FAKE_LOG/scp.n" 2>/dev/null || echo 0) + 1 )); echo "$n" >"$FAKE_LOG/scp.n"',
+        'if (( n <= ${FAKE_SCP_DROPS:-0} )); then echo "scp: Connection closed" >&2; exit 255; fi',
+        'if [ -n "${FAKE_DROP_RATE:-}" ] && (( $(printf "scp-%s-%s" "${FAKE_SEED:-1}" "$n" | cksum | cut -d" " -f1) % 100 < FAKE_DROP_RATE )); then',
+        '  echo "scp: Connection closed" >&2; exit 255',
+        'fi',
+        "exit 0",
+        "",
+      ].join("\n"),
+    );
     chmodSync(join(BIN, "ssh"), 0o755);
     chmodSync(join(BIN, "scp"), 0o755);
   });
@@ -396,6 +421,278 @@ describe("cloud runs past up (fake ssh)", () => {
     expect(ports).toEqual(["ROTIFER_P2P_PORT=19000"]);
     // And the machine checks the edit took, instead of running on another port.
     expect(boot).toContain('grep -qx "ROTIFER_P2P_PORT=19000" /etc/rotifer/p2p.env');
+  });
+
+  // b3-1e (12-07): w3's ufw step exited 255, "Connection closed by UNKNOWN
+  // port 65535", after every other call to it had worked, and the run
+  // stopped. A call whose connection drops is now tried again.
+  describe("an ssh or scp call whose connection drops is tried again (T-252 b3-1e)", () => {
+    const UFW = "# loadtest ufw";
+    const quick = { LOADTEST_SSH_RETRY_WAIT: "0.05" };
+    /** The ufw step's calls, by machine address. */
+    const ufwCalls = (log: string) =>
+      lines(join(log, "ssh.args"))
+        .map((a, i) => [a, readFileSync(join(log, `ssh.${i + 1}.stdin`), "utf-8")] as const)
+        .filter(([, x]) => x.startsWith(UFW))
+        .map(([a]) => a.match(/root@(\S+)/)?.[1]);
+
+    it("install goes on when a step's connection drops twice, logging the machine and the try", () => {
+      const { dir, log, env } = cloudRun("drop-twice");
+      const r = sh("loadtest.sh", install(dir), { ...env, ...quick, FAKE_DROP_ON: UFW, FAKE_DROP_TIMES: "2" });
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain("install: done on every machine");
+      expect(r.err).toContain("t1-b1 (198.51.100.1): ssh exited 255 (Connection closed by UNKNOWN port 65535); trying again in 0.05 s (try 2 of 4)");
+      expect(r.err).toContain("t1-b1 (198.51.100.1): ssh exited 255 (Connection closed by UNKNOWN port 65535); trying again in 0.1 s (try 3 of 4)");
+      expect(ufwCalls(log)).toEqual(["198.51.100.1", "198.51.100.1", "198.51.100.1", "198.51.100.2"]);
+    });
+
+    it("stops after 4 tries when every one drops", () => {
+      const { dir, log, env } = cloudRun("drop-always");
+      const r = sh("loadtest.sh", install(dir), { ...env, ...quick, FAKE_DROP_ON: UFW });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("t1-b1 (198.51.100.1): ssh exited 255 on try 4 of 4");
+      expect(r.err).toContain("could not let 19000/tcp through ufw on t1-b1: ssh exited 255");
+      expect(r.out).not.toContain("install: done");
+      expect(ufwCalls(log)).toEqual(["198.51.100.1", "198.51.100.1", "198.51.100.1", "198.51.100.1"]);
+    });
+
+    it("does not try again a remote command that fails by itself (exit 1)", () => {
+      const { dir, log, env } = cloudRun("remote-fails");
+      const r = sh("loadtest.sh", install(dir), { ...env, ...quick, FAKE_FAIL_ON: UFW });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("could not let 19000/tcp through ufw on t1-b1: exit 1");
+      expect(r.err).not.toContain("trying again");
+      expect(ufwCalls(log)).toEqual(["198.51.100.1"]);
+    });
+
+    it("does not try again past the machines' deadline, when they have powered off", () => {
+      const { dir, log, env } = cloudRun("drop-late", `DEADLINE_MS=${Date.now() - 1000}\n`);
+      const r = sh("loadtest.sh", install(dir), { ...env, ...quick, FAKE_DROP_ON: UFW });
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("t1-b1 (198.51.100.1): ssh exited 255 (Connection closed by UNKNOWN port 65535); not trying again: past the machines' deadline");
+      expect(ufwCalls(log)).toEqual(["198.51.100.1"]);
+    });
+
+    it("fetch gets every machine's results when scp's connection drops twice", () => {
+      const { dir, log, env } = cloudRun("scp-drop");
+      const r = sh("loadtest.sh", ["fetch", "--run-dir", dir], { ...env, ...quick, FAKE_SCP_DROPS: "2" });
+      expect(r.code, r.err).toBe(0);
+      expect(r.err).not.toContain("fetch failed");
+      expect(r.err).toContain("t1-b1 (198.51.100.1): scp exited 255 (scp: Connection closed); trying again in 0.05 s (try 2 of 4)");
+      const fetched = lines(join(log, "scp.args")).map((a) => a.match(/root@([^:]+):/)?.[1]);
+      expect(fetched).toEqual(["198.51.100.1", "198.51.100.1", "198.51.100.1", "198.51.100.2"]);
+    });
+  });
+
+  // The gate against this kind of failure coming back (T-252, 12-07: through
+  // the run's proxy about 1 in 9 SSH connections and 5 of 30 Vultr API calls
+  // failed, one at a time; b3-1c, b3-1d and b3-1e each stopped on one). A
+  // whole run, up to down, on a fake Vultr API and fake ssh and scp that fail
+  // about 1 call in 5, the same calls on every run (fixed seeds). It must get
+  // through and leave nothing billed; with retries off, the same run fails.
+  describe("a whole run gets through when 1 call in 5 fails (T-252 fault injection)", () => {
+    interface Inst { id: string; label: string; tags: string[]; main_ip: string; firewall_group_id: string }
+    interface Rule { id: number; protocol: string; port: string; subnet: string; subnet_size: number }
+    let instances: Inst[] = [];
+    let groups: Array<{ id: string; description: string }> = [];
+    let rules: Record<string, Rule[]> = {};
+    let next = 0;
+    let most = 0; // the most machines the account held at once
+    let rand = () => 1;
+    let rate = 0;
+    const injected = { dropped: 0, droppedAfter: 0, error: 0 };
+    let server: Server;
+    let api = "";
+
+    /** mulberry32: a small PRNG, so a seed gives the same failures every run. */
+    const prng = (seed: number) => () => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    function reset(seed: number, percent: number) {
+      instances = [];
+      groups = [];
+      rules = {};
+      next = 0;
+      most = 0;
+      rand = prng(seed);
+      rate = percent / 100;
+      injected.dropped = injected.droppedAfter = injected.error = 0;
+    }
+
+    beforeAll(async () => {
+      server = createServer((req, res) => {
+        let raw = "";
+        req.on("data", (d) => (raw += d));
+        req.on("end", () => {
+          const u = new URL(req.url ?? "/", "http://x");
+          const m = req.method ?? "GET";
+          // Fail: no answer (before or after the call takes effect), or HTTP 503 (no effect).
+          let after = false;
+          if (rand() < rate) {
+            const kind = rand();
+            if (kind < 0.4) {
+              injected.dropped++;
+              req.socket.destroy();
+              return;
+            }
+            if (kind < 0.8) {
+              injected.droppedAfter++;
+              after = true;
+            } else {
+              injected.error++;
+              res.writeHead(503, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: "Service Unavailable", status: 503 }));
+              return;
+            }
+          }
+          const send = (code: number, body?: unknown) => {
+            if (after) {
+              req.socket.destroy();
+              return;
+            }
+            if (body === undefined) {
+              res.writeHead(code);
+              res.end();
+            } else {
+              res.writeHead(code, { "content-type": "application/json" });
+              res.end(JSON.stringify(body));
+            }
+          };
+          const meta = (n: number) => ({ total: n, links: { next: "", prev: "" } });
+          const one = u.pathname.match(/^\/instances\/([^/]+)$/);
+          const group = u.pathname.match(/^\/firewalls\/([^/]+)$/);
+          const groupRules = u.pathname.match(/^\/firewalls\/([^/]+)\/rules$/);
+          const oneRule = u.pathname.match(/^\/firewalls\/([^/]+)\/rules\/(\d+)$/);
+          const gone = { error: "Not found.", status: 404 };
+          if (m === "GET" && u.pathname === "/instances") send(200, { instances, meta: meta(instances.length) });
+          else if (m === "GET" && one) {
+            const i = instances.find((x) => x.id === one[1]);
+            send(i ? 200 : 404, i ? { instance: i } : gone);
+          } else if (m === "POST" && u.pathname === "/instances") {
+            const b = JSON.parse(raw);
+            const i: Inst = { id: `i-${++next}`, label: b.label, tags: b.tags, main_ip: `198.51.100.${10 + next}`, firewall_group_id: "" };
+            instances.push(i);
+            most = Math.max(most, instances.length);
+            send(202, { instance: { ...i, main_ip: "0.0.0.0" } });
+          } else if (m === "DELETE" && one) {
+            const n = instances.length;
+            instances = instances.filter((x) => x.id !== one[1]);
+            send(instances.length < n ? 204 : 404, instances.length < n ? undefined : gone);
+          } else if (m === "PATCH" && one) {
+            const i = instances.find((x) => x.id === one[1]);
+            if (i) i.firewall_group_id = JSON.parse(raw).firewall_group_id;
+            send(i ? 204 : 404, i ? undefined : gone);
+          } else if (m === "GET" && u.pathname === "/firewalls") send(200, { firewall_groups: groups, meta: meta(groups.length) });
+          else if (m === "POST" && u.pathname === "/firewalls") {
+            const g = { id: `g-${++next}`, description: JSON.parse(raw).description };
+            groups.push(g);
+            rules[g.id] = [];
+            send(201, { firewall_group: g });
+          } else if (m === "DELETE" && group) {
+            groups = groups.filter((g) => g.id !== group[1]);
+            send(204);
+          } else if (m === "GET" && groupRules) {
+            const list = rules[groupRules[1]] ?? [];
+            send(200, { firewall_rules: list, meta: meta(list.length) });
+          } else if (m === "POST" && groupRules) {
+            const b = JSON.parse(raw);
+            const r: Rule = { id: ++next, protocol: b.protocol, port: b.port, subnet: b.subnet, subnet_size: b.subnet_size };
+            (rules[groupRules[1]] ??= []).push(r);
+            send(201, { firewall_rule: r });
+          } else if (m === "DELETE" && oneRule) {
+            rules[oneRule[1]] = (rules[oneRule[1]] ?? []).filter((r) => r.id !== Number(oneRule[2]));
+            send(204);
+          } else send(404, gone);
+        });
+      });
+      await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+      api = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    });
+    afterAll(() => new Promise<void>((r) => server.close(() => r())));
+
+    const step = (args: string[], env: Record<string, string>) =>
+      new Promise<{ code: number; out: string; err: string }>((resolve) => {
+        const child = spawn("bash", [join(DIR, "loadtest.sh"), ...args], { env: { ...process.env, ...env } });
+        let out = "";
+        let err = "";
+        child.stdout.on("data", (d) => (out += d));
+        child.stderr.on("data", (d) => (err += d));
+        const timer = setTimeout(() => child.kill("SIGKILL"), 120_000);
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          resolve({ code: code ?? -1, out, err });
+        });
+      });
+
+    /** up → install → start → run → down; stops at the first step that fails. */
+    async function wholeRun(tag: string, extra: Record<string, string>) {
+      const dir = join(ROOT, `chaos-${tag}`);
+      const log = join(dir, "fake-log");
+      mkdirSync(log, { recursive: true });
+      writeFileSync(join(ROOT, "key"), "not a key\n");
+      const token = join(ROOT, "vultr-token-chaos");
+      writeFileSync(token, "dummy-not-a-token\n");
+      chmodSync(token, 0o600);
+      const env = {
+        PATH: `${BIN}:${process.env.PATH}`, FAKE_LOG: log, LOADTEST_TOKEN_FILE: token, VULTR_API: api,
+        LOADTEST_SSH_WAIT_SECONDS: "20", LOADTEST_SSH_RETRY_SECONDS: "0.1",
+        LOADTEST_SSH_RETRY_WAIT: "0.05", LOADTEST_API_RETRY_SECONDS: "0.05", LOADTEST_FETCH_MARGIN_SECONDS: "60",
+        FAKE_DROP_RATE: "20", FAKE_SEED: "7", ...extra,
+      };
+      const steps: Array<[string, string[]]> = [
+        ["up", [
+          "up", "--run-dir", dir, "--provider", "vultr", "--run-id", tag, "--bootstrap-machines", "1", "--workers", "2",
+          "--ttl-minutes", "10", "--regions", "fra,ams", "--type", "vc2-1c-1gb", "--image", "2284", "--ssh-key-ref", "k",
+          "--ssh-key-file", join(ROOT, "key"), "--operator-ip", "203.0.113.7", "--port-from", "19000", "--port-to", "19200",
+          "--bootstrap-port", "19000",
+        ]],
+        ["install", install(dir)],
+        ["start", start(dir, "19100")],
+        ["run", ["run", "--run-dir", dir, "--announcements", "3", "--interval-seconds", "1", "--collect-seconds", "1", "--settle-seconds", "0"]],
+        ["down", ["down", "--run-dir", dir]],
+      ];
+      const done: string[] = [];
+      let last = { code: 0, out: "", err: "" };
+      let errs = "";
+      for (const [name, args] of steps) {
+        last = await step(args, env);
+        errs += last.err;
+        if (last.code !== 0) return { dir, log, done, failed: name, last, errs };
+        done.push(name);
+      }
+      return { dir, log, done, failed: "", last, errs };
+    }
+
+    it("gets through up, install, start, run and down, and leaves nothing billed", async () => {
+      reset(11, 20);
+      const r = await wholeRun("ff", {});
+      expect(r.failed, `${r.failed}: ${r.last.err.slice(-1500)}`).toBe("");
+      expect(r.done).toEqual(["up", "install", "start", "run", "down"]);
+      expect(r.last.out).toContain("machines still billed for run ff: 0");
+      expect(instances).toEqual([]);
+      expect(groups).toEqual([]);
+      expect(most, "never a machine created twice").toBe(3);
+      // Failures were injected on both sides and taken by retries.
+      expect(injected.dropped + injected.droppedAfter + injected.error, `API failures injected: ${JSON.stringify(injected)}`).toBeGreaterThanOrEqual(3);
+      expect(r.errs).toMatch(/retrying in|no answer, and nothing was created; trying again|no answer, but it was created/);
+      expect(r.errs).toMatch(/ssh exited 255 \(Connection closed by UNKNOWN port 65535\); trying again/);
+    }, 400_000);
+
+    it("fails with the same failures and retries off (the control)", async () => {
+      reset(11, 20);
+      const r = await wholeRun("fc", { LOADTEST_SSH_TRIES: "1", LOADTEST_API_TRIES: "1" });
+      expect(r.failed, "a step fails without retries").not.toBe("");
+      // Clean up as an operator would: down with retries and no failures.
+      reset(1, 0);
+      const env = {
+        PATH: `${BIN}:${process.env.PATH}`, FAKE_LOG: r.log, LOADTEST_TOKEN_FILE: join(ROOT, "vultr-token-chaos"), VULTR_API: api,
+        LOADTEST_API_RETRY_SECONDS: "0.05", LOADTEST_SSH_RETRY_WAIT: "0.05",
+      };
+      if (existsSync(join(r.dir, "run.env"))) await step(["down", "--run-dir", r.dir], env);
+    }, 400_000);
   });
 
   // b3-1c and b3-1d (12-07): 45.77.67.69 never answered SSH through the
@@ -508,6 +805,8 @@ describe("cloud runs past up (fake ssh)", () => {
       const env = {
         ...c.env, LOADTEST_TOKEN_FILE: token, VULTR_API: api, LOADTEST_API_RETRY_SECONDS: "0.05",
         LOADTEST_SSH_WAIT_SECONDS: "2", FAKE_DEAD_RE: dead,
+        // down calls the dead machine too: every call there is tried again (cloud_retry), quickly here.
+        LOADTEST_SSH_RETRY_WAIT: "0.05",
       };
       return { ...c, env };
     }
@@ -1412,6 +1711,22 @@ describe("cloud runs past up (fake ssh)", () => {
       expect(count(c.log, /'announce'/)).toBeLessThan(20);
       expect(r.secs, "stopped at the margin, 30 s in").toBeLessThan(50);
     }, 90_000);
+
+    it("tries a dropped call again, but never past the stop line (T-252 b3-1e)", async () => {
+      // The stop line is 30 s in (deadline 75 s, margin 45 s). Every announce
+      // drops, and tries wait 20 s, then 40 s. The first announcement's
+      // second try starts 20 s in; a third would start past the stop line, so
+      // there is none, and the four later announcements get one try each.
+      // Against the deadline alone, the first would try again at 60 s.
+      const c = eightWorkers("run-retry-stop", `DEADLINE_MS=${Date.now() + 75_000}\n`);
+      const r = await runAsync(runArgs(c.dir, 5, 5, 5), {
+        ...c.env, LOADTEST_FETCH_MARGIN_SECONDS: "45", FAKE_DROP_ON: "'announce'", LOADTEST_SSH_RETRY_WAIT: "20",
+      });
+      expect(r.err).toMatch(/ssh exited 255 \(Connection closed by UNKNOWN port 65535\); trying again in 20 s \(try 2 of 4\)/);
+      expect(r.err).toMatch(/ssh exited 255 \(Connection closed by UNKNOWN port 65535\); not trying again: past the run's stop line/);
+      expect(count(c.log, /'announce'/)).toBe(6);
+      expect(r.secs, "no try past the stop line, 30 s in").toBeLessThan(45);
+    }, 120_000);
   });
 
   describe("start lists the cloud firewall's rules when no node connects (T-252 b3-1a)", () => {
@@ -1704,7 +2019,7 @@ describe("vultr: list, retries and create on the real answer's shape", () => {
   const RUN = "dbbeee32-1174-486f-8fc5-0238fe4bedba";
   const OFFICIAL = "0f0f0f0f-0000-4000-8000-000000000002";
 
-  interface Fail { method: string; path: RegExp; times: number; after?: "apply" }
+  interface Fail { method: string; path: RegExp; times: number; after?: "apply"; code?: number }
   let instances: Inst[] = [];
   let fails: Fail[] = [];
   let hide = new Set<string>();
@@ -1735,6 +2050,7 @@ describe("vultr: list, retries and create on the real answer's shape", () => {
         const f = fails.find((x) => x.method === m && x.path.test(u.pathname) && x.times > 0);
         if (f) {
           f.times--;
+          if (f.code) return json(res, f.code, { error: "Service Unavailable", status: f.code }); // answered, no effect
           if (f.after === "apply") handle(m, u, raw, null); // the call takes effect; no answer is sent
           req.socket.destroy();
           return;
@@ -1918,6 +2234,16 @@ describe("vultr: list, retries and create on the real answer's shape", () => {
     fails = [{ method: "POST", path: /^\/instances$/, times: 1 }];
     const r = await create(runDir("create-retry").env);
     expect(r.code, r.err).toBe(0);
+    expect(posts()).toBe(2);
+    expect(instances.filter((i) => i.label === "t1-b1")).toHaveLength(1);
+  });
+
+  it("create answered HTTP 503 looks for the machine, finds none and posts again, making one (T-252)", async () => {
+    reset([inst(OFFICIAL, "rotifer-node-2", [], "203.0.113.2")]);
+    fails = [{ method: "POST", path: /^\/instances$/, times: 1, code: 503 }];
+    const r = await create(runDir("create-503").env);
+    expect(r.code, r.err).toBe(0);
+    expect(r.err).toContain("HTTP 503");
     expect(posts()).toBe(2);
     expect(instances.filter((i) => i.label === "t1-b1")).toHaveLength(1);
   });
@@ -2145,5 +2471,39 @@ describe("node-host.sh collect: memory (T-252 ①)", () => {
     // Pss_Anon is not Pss: only the "Pss:" line counts.
     expect(lines[0]).toMatchObject({ node: 1, ok: true, rssAnonKb: 25_000, pssKb: 33_000, p2pMemory: MEMORY });
     expect(lines[1]).toMatchObject({ node: 2, ok: true, rssAnonKb: null, pssKb: null, p2pMemory: null });
+  });
+});
+
+
+describe("node-host.sh announce and search run once per gene, though ssh tries them again (T-252 b3-1e)", () => {
+  const nh = (args: string[]) => sh("node-host.sh", args);
+  it("announce skips a gene already in published.jsonl", () => {
+    const out = join(ROOT, "nh-once-out");
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, "published.jsonl"), `${JSON.stringify({ machine: "m", node: 1, gene: "lt-t1-1", geneId: `v2:${"a".repeat(64)}` })}\n`);
+    // No nodes.tsv under --root: announcing for real would stop at "no node 1".
+    const root = join(ROOT, "nh-once-root");
+    mkdirSync(root, { recursive: true });
+    const again = nh(["announce", "--root", root, "--machine", "m", "--node", "1", "--gene", "lt-t1-1", "--out", out]);
+    expect(again.code, again.err).toBe(0);
+    expect(again.err).toContain("lt-t1-1 is already in published.jsonl; not announcing it again");
+    expect(readFileSync(join(out, "published.jsonl"), "utf-8").trim().split("\n")).toHaveLength(1);
+    const other = nh(["announce", "--root", root, "--machine", "m", "--node", "1", "--gene", "lt-t1-2", "--out", out]);
+    expect(other.code).not.toBe(0);
+  });
+
+  it("search skips a gene ID already in search.jsonl", () => {
+    const out = join(ROOT, "nh-once-search");
+    mkdirSync(out, { recursive: true });
+    const id = `v2:${"b".repeat(64)}`;
+    writeFileSync(join(out, "search.jsonl"), `${JSON.stringify({ machine: "m", node: 2, geneId: id, found: true })}\n`);
+    const root = join(ROOT, "nh-once-root");
+    mkdirSync(root, { recursive: true });
+    const again = nh(["search", "--root", root, "--machine", "m", "--node", "2", "--gene-id", id, "--out", out]);
+    expect(again.code, again.err).toBe(0);
+    expect(again.err).toContain(`${id} is already in search.jsonl; not searching again`);
+    expect(readFileSync(join(out, "search.jsonl"), "utf-8").trim().split("\n")).toHaveLength(1);
+    const other = nh(["search", "--root", root, "--machine", "m", "--node", "2", "--gene-id", `v2:${"c".repeat(64)}`, "--out", out]);
+    expect(other.code).not.toBe(0);
   });
 });

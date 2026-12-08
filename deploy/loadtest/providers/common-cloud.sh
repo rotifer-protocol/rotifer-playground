@@ -23,20 +23,23 @@ cloud_check_token() {
 # or a non-2xx answer fails, naming the provider, the call, the status and
 # the API's error message (never the request headers).
 #
-# Retries (11-30: curl 35 on GET, POST and DELETE through the run's exit):
-# no answer, an empty answer to a GET, and HTTP 429 or 5xx are tried again,
-# LOADTEST_API_TRIES times in all (4), waiting LOADTEST_API_RETRY_SECONDS (2)
-# and doubling. A POST is never repeated here: it may have created something
-# whose answer was lost, so the provider looks before it posts again
-# (vultr_post). No answer after the last try exits 75, any other failure 1,
-# so a caller can tell "the call may have happened" from "it was refused".
+# Retries (11-30: curl 35 on GET, POST and DELETE through the run's exit;
+# 12-07: 5 of 30 calls to the Vultr API through the run's proxy failed):
+# no answer (any curl failure: 7, 28, 35, 52, 56 ...), an empty answer to a
+# GET, and HTTP 429 or 5xx are tried again, LOADTEST_API_TRIES times in all
+# (4), waiting LOADTEST_API_RETRY_SECONDS (3) and doubling, as cloud_retry
+# does for ssh (estimates). A POST is never repeated here: it may have
+# created something whose answer was lost, so the provider looks before it
+# posts again (vultr_post). No answer, or a POST answered 429 or 5xx, exits
+# 75; any other failure 1: a caller can tell "the call may have happened"
+# from "it was refused".
 # A DELETE answered 404 after a retry is done (the lost answer was the
 # delete). With CLOUD_API_404=ok, a 404 returns 3 instead of failing.
 cloud_api() {
 	local method="$1" url="$2" body="${3:-}" out status token where try=1 tries wait
 	where="$PROVIDER_NAME: $method ${url%%\?*}"
 	tries="${LOADTEST_API_TRIES:-4}"
-	wait="${LOADTEST_API_RETRY_SECONDS:-2}"
+	wait="${LOADTEST_API_RETRY_SECONDS:-3}"
 	[[ -n "${LOADTEST_TOKEN_FILE:-}" && -r "$LOADTEST_TOKEN_FILE" ]] ||
 		die "$where: set LOADTEST_TOKEN_FILE to a readable file holding the API token"
 	out="$(mktemp)"
@@ -68,6 +71,13 @@ cloud_api() {
 	if [[ "$status" == 000 ]]; then
 		rm -f "$out"
 		log "$where: no answer (network error or timeout), $try of $tries tries"
+		exit 75
+	fi
+	# A POST answered 429 or 5xx may or may not have made what it asked for,
+	# as when there was no answer: the provider looks before it posts again.
+	if [[ "$method" == POST && ("$status" == 429 || "$status" == 5*) ]]; then
+		rm -f "$out"
+		log "$where: HTTP $status"
 		exit 75
 	fi
 	if [[ "$status" == 404 && ("$method" == DELETE && $try -gt 1) ]]; then
@@ -154,13 +164,57 @@ provider_wait_ready() {
 	log "$2 ($1): SSH answered after $SSH_WAITED s"
 }
 
+# cloud_retry NAME IP INPUT CMD...: run CMD (ssh or scp) with INPUT on its
+# standard input (none when empty), and again when it exits 255.
+#
+# b3-1e (12-07): w3's ufw step exited 255, `Connection closed by UNKNOWN
+# port 65535`, after every other call to it had worked; the proxy logged
+# failed first hops to three of the run's machines that evening. ssh and
+# scp exit 255 when the connection or the login fails; a remote command that
+# fails exits with its own status, and is not tried again.
+#
+# LOADTEST_SSH_TRIES (4) tries in all, waiting LOADTEST_SSH_RETRY_WAIT (3)
+# seconds, doubling: 3, 6, 12. Both numbers are estimates: no run measured
+# how long a drop lasts. No try starts after SSH_RETRY_UNTIL_MS (wall clock,
+# ms): run sets it to its stop line; otherwise it is the run's deadline,
+# when the machines power themselves off and every call would fail.
+#
+# A call that drops after the remote command ran runs it again: every remote
+# step loadtest.sh sends can run twice (install, ufw and the allow rule
+# replace what an earlier run left; node-host.sh announce and search skip a
+# gene they already recorded), except node-host.sh start, which refuses
+# nodes that are already running.
+cloud_retry() {
+	local name="$1" ip="$2" input="$3" try=1 tries="${LOADTEST_SSH_TRIES:-4}" wait="${LOADTEST_SSH_RETRY_WAIT:-3}" rc err stop_at
+	shift 3
+	stop_at="${SSH_RETRY_UNTIL_MS:-${DEADLINE_MS:-}}"
+	err="$(mktemp)"
+	while :; do
+		rc=0
+		if [[ -n "$input" ]]; then "$@" <<<"$input" 2>"$err" || rc=$?; else "$@" </dev/null 2>"$err" || rc=$?; fi
+		((rc == 255 && try < tries)) || break
+		if [[ "$stop_at" =~ ^[0-9]+$ ]] && (($(now_ms) + ${wait%.*} * 1000 >= stop_at)); then
+			log "$name ($ip): $1 exited 255 ($(tail -n 1 "$err")); not trying again: past $( [[ -n "${SSH_RETRY_UNTIL_MS:-}" ]] && echo "the run's stop line" || echo "the machines' deadline")"
+			break
+		fi
+		log "$name ($ip): $1 exited 255 ($(tail -n 1 "$err")); trying again in $wait s (try $((try + 1)) of $tries)"
+		sleep "$wait"
+		wait="$(awk -v w="$wait" 'BEGIN { print w * 2 }')"
+		try=$((try + 1))
+	done
+	cat "$err" >&2
+	rm -f "$err"
+	if ((rc == 255 && try > 1)); then log "$name ($ip): $1 exited 255 on try $try of $tries"; fi
+	return "$rc"
+}
+
 provider_exec() {
 	ssh_opts
-	ssh "${SSH_OPTS[@]}" -i "$SSH_KEY_FILE" "root@$1" "MACHINE_HOME=/root bash -s" <<<"$3"
+	cloud_retry "$2" "$1" "$3" ssh "${SSH_OPTS[@]}" -i "$SSH_KEY_FILE" "root@$1" "MACHINE_HOME=/root bash -s"
 }
 
 provider_fetch() {
 	ssh_opts
 	mkdir -p "$4"
-	scp -q -r "${SSH_OPTS[@]}" -i "$SSH_KEY_FILE" "root@$1:/root/$3/." "$4/"
+	cloud_retry "$2" "$1" "" scp -q -r "${SSH_OPTS[@]}" -i "$SSH_KEY_FILE" "root@$1:/root/$3/." "$4/"
 }

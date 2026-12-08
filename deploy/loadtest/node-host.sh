@@ -294,6 +294,13 @@ cmd_announce() {
 	need_tools
 	mkdir -p "$FLAG_out"
 	local line home peer genes="$FLAG_root/genes" t0 t1 body
+	# Already recorded: an ssh call that dropped after it ran is tried again
+	# (loadtest.sh cloud_retry); publish once.
+	if [[ -f "$FLAG_out/published.jsonl" ]] &&
+		jq -se --arg g "$FLAG_gene" 'any(.[]; .gene == $g)' "$FLAG_out/published.jsonl" >/dev/null 2>&1; then
+		printf 'node-host.sh: %s is already in published.jsonl; not announcing it again\n' "$FLAG_gene" >&2
+		return 0
+	fi
 	line="$(node_line "$FLAG_node")"
 	IFS=$'\t' read -r home peer <<<"$line"
 	mkdir -p "$genes/$FLAG_gene"
@@ -317,6 +324,12 @@ cmd_search() {
 	need_tools
 	mkdir -p "$FLAG_out"
 	local line home peer t0 t1 body found=false
+	# One search per gene ID: a retried ssh call does not search twice.
+	if [[ -f "$FLAG_out/search.jsonl" ]] &&
+		jq -se --arg g "$FLAG_gene_id" 'any(.[]; .geneId == $g)' "$FLAG_out/search.jsonl" >/dev/null 2>&1; then
+		printf 'node-host.sh: %s is already in search.jsonl; not searching again\n' "$FLAG_gene_id" >&2
+		return 0
+	fi
 	line="$(node_line "$FLAG_node")"
 	IFS=$'\t' read -r home peer <<<"$line"
 	t0="$(now_ms)"

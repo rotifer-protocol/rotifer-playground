@@ -1002,6 +1002,8 @@ cmd_run() {
 	else margin_text="${LOADTEST_FETCH_MARGIN_SECONDS:-900} s"; fi
 	if [[ "${DEADLINE_MS:-}" =~ ^[0-9]+$ ]]; then
 		stop_ms=$((DEADLINE_MS - margin_ms))
+		# A dropped ssh call is tried again (cloud_retry), but never past here.
+		SSH_RETRY_UNTIL_MS="$stop_ms"
 		local planned_end=$(($(now_ms) + (FLAG_announcements - 1) * FLAG_interval_seconds * 1000 + FLAG_settle_seconds * 1000))
 		((planned_end <= stop_ms)) ||
 			die "$FLAG_announcements announcements $FLAG_interval_seconds s apart and $FLAG_settle_seconds s to settle would end after the machines' deadline less $margin_text for fetch ($((stop_ms > $(now_ms) ? (stop_ms - $(now_ms)) / 1000 : 0)) s from now). Nothing was published: publish fewer, or up a new run with a longer --ttl-minutes"

@@ -110,6 +110,16 @@ a deleted machine's address to the next new one, with a new key. Each
 machine gets one SSH connection, reused by every call for 2 minutes after
 the last (socket in `/tmp/rotifer-lt-<uid>/`).
 
+An ssh or scp call whose connection drops (exit 255) is tried again: 4
+tries in all, waiting 3, 6 and 12 s (`LOADTEST_SSH_TRIES`,
+`LOADTEST_SSH_RETRY_WAIT`; both estimates), with the machine and the try in
+the log. A remote command that fails by itself is not tried again. No try
+starts past the machines' deadline, nor, in `run`, past its stop line (the
+deadline less the fetch margin). A retried call can run its remote step a
+second time: every step allows that (`node-host.sh announce` and `search`
+skip a gene they already recorded), except `node-host.sh start`, which
+refuses nodes already started.
+
 A Vultr run takes at most
 49 machines: its firewall group holds 50 rules, one per machine plus SSH.
 `up` refuses a bigger run before renting anything.
@@ -180,10 +190,14 @@ whole and filtered here, by the run's tag or a label `<run-id>-b<N>` /
 A machine in `machines.tsv` that the list leaves out is then asked for by
 id; if it still exists, or cannot be asked about, the count is unknown too.
 A call with no answer, an empty answer, HTTP 429 or 5xx is tried 4 times in
-all, waiting 2 s and doubling (`LOADTEST_API_TRIES`,
-`LOADTEST_API_RETRY_SECONDS`). A create is never repeated blind: after a
-lost answer Vultr's list is checked for the machine (or firewall rule)
-first, and if the list cannot be read, `up` stops instead.
+all, waiting 3, 6 and 12 s (`LOADTEST_API_TRIES`,
+`LOADTEST_API_RETRY_SECONDS`; both estimates, from 5 of 30 calls failing
+through the run's exit on 12-07). A create is never repeated blind: after a
+lost answer, or HTTP 429 or 5xx, Vultr's list is checked for the machine (or
+firewall rule) first, and if the list cannot be read, `up` stops instead.
+A test runs a whole small run (`up` to `down`) with 1 in 5 ssh, scp and API
+calls failing, and fails if any step does, if a machine is left, or if a
+machine is made twice; the same run with tries turned off must fail.
 After adding the firewall rules, `up` on Vultr lists the group and checks
 it holds one rule per machine plus SSH; a rule it lacks is added once more,
 and if one is still missing, or the list cannot be read, `up` stops before

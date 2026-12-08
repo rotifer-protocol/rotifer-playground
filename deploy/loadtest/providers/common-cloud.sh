@@ -116,22 +116,42 @@ ssh_opts() {
 		-o ControlMaster=auto -o "ControlPath=$ctl/$RUN_ID-%C" -o ControlPersist=120)
 }
 
-# provider_wait_ready IPV4 NAME: until the machine answers SSH, or die after
-# LOADTEST_SSH_WAIT_SECONDS (600), trying every LOADTEST_SSH_RETRY_SECONDS (5).
-provider_wait_ready() {
-	local ip="$1" name="$2" limit="${LOADTEST_SSH_WAIT_SECONDS:-600}" pause="${LOADTEST_SSH_RETRY_SECONDS:-5}" t0 err last
+# How long install waits for a machine's SSH: LOADTEST_SSH_WAIT_SECONDS,
+# 300 by default. Estimated, not measured: it was 600 until 12-07, and no
+# run has logged how long a machine took (install now logs it, "SSH
+# answered after N s"). b3-1b's whole install, every wait and every
+# machine's setup together, took 5.7 minutes.
+ssh_wait_limit() { printf '%s\n' "${LOADTEST_SSH_WAIT_SECONDS:-300}"; }
+
+# cloud_ssh_ready IPV4 LIMIT: 0 once the machine answers SSH, trying every
+# LOADTEST_SSH_RETRY_SECONDS (5); 1 when it has not after LIMIT seconds.
+# Either way SSH_WAITED holds the seconds waited; on 1, SSH_LAST_ERROR
+# holds SSH's last error line.
+cloud_ssh_ready() {
+	local ip="$1" limit="$2" pause="${LOADTEST_SSH_RETRY_SECONDS:-5}" t0 err
 	ssh_opts
-	t0=$SECONDS
+	t0=$SECONDS SSH_LAST_ERROR=""
 	err="$(mktemp)"
 	until ssh "${SSH_OPTS[@]}" -i "$SSH_KEY_FILE" "root@$ip" true </dev/null 2>"$err"; do
 		if ((SECONDS - t0 >= limit)); then
-			last="$(tail -n 1 "$err")"
+			SSH_LAST_ERROR="$(tail -n 1 "$err")" SSH_WAITED=$((SECONDS - t0))
 			rm -f "$err"
-			die "$name ($ip): SSH did not answer within $limit s (sshd not up yet, or the firewall does not let SSH in from --operator-ip): ${last:-no error text}"
+			return 1
 		fi
 		sleep "$pause"
 	done
+	SSH_WAITED=$((SECONDS - t0))
 	rm -f "$err"
+}
+
+# provider_wait_ready IPV4 NAME: until the machine answers SSH, or die after
+# ssh_wait_limit seconds.
+provider_wait_ready() {
+	local limit
+	limit="$(ssh_wait_limit)"
+	cloud_ssh_ready "$1" "$limit" ||
+		die "$2 ($1): SSH did not answer within $limit s (sshd not up yet, or the firewall does not let SSH in from --operator-ip): ${SSH_LAST_ERROR:-no error text}"
+	log "$2 ($1): SSH answered after $SSH_WAITED s"
 }
 
 provider_exec() {

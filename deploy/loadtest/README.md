@@ -190,10 +190,14 @@ whole and filtered here, by the run's tag or a label `<run-id>-b<N>` /
 A machine in `machines.tsv` that the list leaves out is then asked for by
 id; if it still exists, or cannot be asked about, the count is unknown too.
 A call with no answer, an empty answer, HTTP 429 or 5xx is tried 4 times in
-all, waiting 2 s and doubling (`LOADTEST_API_TRIES`,
-`LOADTEST_API_RETRY_SECONDS`). A create is never repeated blind: after a
-lost answer Vultr's list is checked for the machine (or firewall rule)
-first, and if the list cannot be read, `up` stops instead.
+all, waiting 3, 6 and 12 s (`LOADTEST_API_TRIES`,
+`LOADTEST_API_RETRY_SECONDS`; both estimates, from 5 of 30 calls failing
+through the run's exit on 12-07). A create is never repeated blind: after a
+lost answer, or HTTP 429 or 5xx, Vultr's list is checked for the machine (or
+firewall rule) first, and if the list cannot be read, `up` stops instead.
+A test runs a whole small run (`up` to `down`) with 1 in 5 ssh, scp and API
+calls failing, and fails if any step does, if a machine is left, or if a
+machine is made twice; the same run with tries turned off must fail.
 After adding the firewall rules, `up` on Vultr lists the group and checks
 it holds one rule per machine plus SSH; a rule it lacks is added once more,
 and if one is still missing, or the list cannot be read, `up` stops before

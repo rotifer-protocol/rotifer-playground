@@ -67,6 +67,8 @@ Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
 
   run     --run-dir DIR --announcements A --interval-seconds S
           --collect-seconds C --settle-seconds X
+          [--burst-announcements N --burst-seconds M --burst-after-seconds T]
+          [--churn-percent P --churn-down-seconds D --churn-after-seconds U]
       Publish A announcements, one every S seconds from a random node, look
       each one up from a node on another machine, and collect every node
       every C seconds; keep collecting X seconds after the last one.
@@ -75,6 +77,17 @@ Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
       machines' deadline (up's --ttl-minutes), so fetch still has time;
       stops when publishing falls behind to that point, or when collect
       fails on every machine 3 rounds in a row.
+      Burst (all three flags or none): T seconds after run starts, publish N
+      more announcements evenly over M seconds, beside the regular ones,
+      named lt-<run-id>-burst-<k> and marked "round": "burst" (no search:
+      the regular ones measure search, and the burst keeps its pace).
+      Churn (all three flags or none): U seconds after run starts, stop P %
+      of the workers' nodes (rounded, at least 1), picked at random, and
+      start them again D seconds later, each with its own node key. Each
+      machine records when each node stopped and was back in churn.jsonl.
+      No announcement or search comes from a node while it is down. The run
+      ends X seconds after the last announcement of both kinds and the
+      churned nodes are back. analyze.mts reports both on their own rows.
 
   fetch   --run-dir DIR
       Copy every machine's results into DIR/results/<machine>/, with a
@@ -156,7 +169,8 @@ parse_flags() {
 			--image | --ssh-key-ref | --ssh-key-file | --operator-ip | --port-from | --port-to | --cli | --cli-version | \
 			--deploy-commit | --bootstrap-quota-bytes | --nodes-per-machine | --first-port | --batch-size | --batch-pause | \
 			--announcements | --interval-seconds | --collect-seconds | --settle-seconds | --at | --max-machines | \
-			--bootstrap-port | --connect-seconds)
+			--bootstrap-port | --connect-seconds | --burst-announcements | --burst-seconds | --burst-after-seconds | \
+			--churn-percent | --churn-down-seconds | --churn-after-seconds)
 			[[ $# -ge 2 && "$2" != --* ]] || die "$1 needs a value"
 			local name="${1#--}"
 			printf -v "FLAG_${name//-/_}" '%s' "$2"
@@ -977,6 +991,114 @@ round_result() {
 	fi
 }
 
+# all_or_none FLAG...: every one of these flags was passed, or none; prints
+# 1 when all were, 0 when none.
+all_or_none() {
+	local f v n=0
+	for f in "$@"; do
+		v="FLAG_${f//-/_}"
+		if [[ -n "${!v:-}" ]]; then n=$((n + 1)); fi
+	done
+	local names
+	names="$(printf -- ' --%s' "$@")"
+	if ((n == 0)); then echo 0; elif ((n == $#)); then echo 1; else die "pass all of${names} or none of them"; fi
+}
+
+# pick_live LINES: a random "name<TAB>ip<TAB>node" among the workers' nodes
+# that is not down (DOWN: " name#node ..."). Fails when 200 picks found
+# only nodes that are down.
+pick_live() {
+	local w name ip node _
+	for _ in $(seq 1 200); do
+		w="${workers[$((RANDOM % ${#workers[@]}))]}"
+		IFS=$'\t' read -r name _ ip _ <<<"$w"
+		node=$((RANDOM % nodes + 1))
+		if [[ "$DOWN" != *" $name#$node "* ]]; then
+			printf '%s\t%s\t%s\n' "$name" "$ip" "$node"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# publish_one ROUND GENE yes|no: announce GENE from a random node that is
+# up; with yes, look it up from a node that is up on a random machine, never
+# the publisher (a node does not count itself as a provider,
+# crates/rotifer-core/src/p2p/discover.rs).
+publish_one() {
+	local round="$1" gene="$2" search="$3" pick name ip pub_node o_name o_ip id where search_node
+	pick="$(pick_live)" || {
+		log "announce $gene skipped: no node up"
+		return 0
+	}
+	IFS=$'\t' read -r name ip pub_node <<<"$pick"
+	host_cmd "$name" "$ip" announce --node "$pub_node" --gene "$gene" --round "$round" || log "announce $gene failed on $name"
+	[[ "$search" == yes ]] || return 0
+	id="$(on "$name" "$ip" "jq -r --arg g '$gene' 'select(.gene == \$g) | .geneId' \"\$MACHINE_HOME/$REMOTE_OUT/published.jsonl\" | tail -n 1" || true)"
+	[[ "$id" =~ ^v2:[0-9a-f]{64}$ ]] || return 0
+	local other
+	other="${workers[$(((RANDOM % ${#workers[@]})))]}"
+	IFS=$'\t' read -r o_name _ o_ip _ <<<"$other"
+	where=other
+	if [[ "$o_name" == "$name" ]]; then where=same; fi
+	for _ in $(seq 1 50); do
+		search_node="$(pick_search_node "$pub_node" "$nodes" "$where" "$RANDOM")" || {
+			log "search $gene skipped: the publisher is the only node on its machine"
+			return 0
+		}
+		[[ "$DOWN" == *" $o_name#$search_node "* ]] || break
+		search_node=""
+	done
+	[[ -n "$search_node" ]] || {
+		log "search $gene skipped: no node up on $o_name"
+		return 0
+	}
+	host_cmd "$o_name" "$o_ip" search --node "$search_node" --gene-id "$id" || log "search $gene failed on $o_name"
+}
+
+# churn_pick PERCENT: the nodes churn stops, "name<TAB>ip<TAB>i,j,..." per
+# machine: PERCENT of all the workers' nodes, rounded, at least one, picked
+# at random.
+churn_pick() {
+	local all=() w name ip i j t n
+	for w in "${workers[@]}"; do
+		IFS=$'\t' read -r name _ ip _ <<<"$w"
+		for ((i = 1; i <= nodes; i++)); do all+=("$name"$'\t'"$ip"$'\t'"$i"); done
+	done
+	n=$(((${#all[@]} * $1 + 50) / 100))
+	((n >= 1)) || n=1
+	# Fisher–Yates, the first n.
+	for ((i = ${#all[@]} - 1; i > 0; i--)); do
+		j=$((RANDOM % (i + 1)))
+		t="${all[$i]}" all[$i]="${all[$j]}" all[$j]="$t"
+	done
+	printf '%s\n' "${all[@]:0:n}" | sort -t$'\t' -k1,1 -k3,3n |
+		awk -F'\t' '{ k = $1 "\t" $2; l[k] = (k in l) ? l[k] "," $3 : $3; if (!(k in o)) o[k] = ++c } END { for (k in o) r[o[k]] = k; for (i = 1; i <= c; i++) print r[i] "\t" l[r[i]] }'
+}
+
+# churn_all stop-nodes|start-nodes: on every machine of CHURN_PLAN at once.
+# Exits 1 when it failed on any.
+churn_all() {
+	local name ip list pid pids=() rc=0
+	while IFS=$'\t' read -r name ip list; do
+		[[ -n "$name" ]] || continue
+		host_cmd "$name" "$ip" "$1" --cli "$CLI" --nodes "$list" &
+		pids+=("$!")
+	done <"$RUN_DIR/churn.plan"
+	for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || rc=1; done
+	return "$rc"
+}
+
+# stop_bg: the collection round and a churn step still running.
+stop_bg() {
+	stop_round
+	if [[ -n "${churn_pid:-}" ]]; then
+		if [[ "$(ps -o ppid= -p "$churn_pid" 2>/dev/null | tr -d ' ')" == "$$" ]]; then kill_tree "$churn_pid"; fi
+		wait "$churn_pid" 2>/dev/null || true
+		churn_pid=""
+	fi
+}
+
 cmd_run() {
 	parse_flags "$@"
 	load_run
@@ -985,8 +1107,27 @@ cmd_run() {
 	require_int interval-seconds 1 86400
 	require_int collect-seconds 1 3600
 	require_int settle-seconds 0 86400
-	local workers=() nodes k=0 next_pub next_col end_ms now w name ip gene id out other pub_node search_node where
+	local burst churn
+	burst="$(all_or_none burst-announcements burst-seconds burst-after-seconds)" || exit 1
+	churn="$(all_or_none churn-percent churn-down-seconds churn-after-seconds)" || exit 1
+	local burst_n=0 burst_ms=0 burst_after_ms=0 churn_pct=0 churn_down_ms=0 churn_after_ms=0
+	if ((burst)); then
+		require_int burst-announcements 1 100000
+		require_int burst-seconds 1 86400
+		require_int burst-after-seconds 0 86400
+		burst_n="$FLAG_burst_announcements" burst_ms=$((FLAG_burst_seconds * 1000)) burst_after_ms=$((FLAG_burst_after_seconds * 1000))
+	fi
+	if ((churn)); then
+		require_int churn-percent 1 100
+		require_int churn-down-seconds 1 86400
+		require_int churn-after-seconds 0 86400
+		[[ -n "${CLI:-}" ]] || die "run install first"
+		churn_pct="$FLAG_churn_percent" churn_down_ms=$((FLAG_churn_down_seconds * 1000)) churn_after_ms=$((FLAG_churn_after_seconds * 1000))
+	fi
+	local nodes k=0 bk=0 next_pub next_col next_burst=0 end_ms now t0 name ip list i
 	local worker_line
+	workers=()
+	DOWN=" "
 	while IFS= read -r worker_line; do workers+=("$worker_line"); done < <(machines worker)
 	((${#workers[@]})) || die "no worker machines"
 	nodes="$(awk -F'\t' 'END { print NR - 1 }' "$RUN_DIR/machines/${workers[0]%%$'\t'*}/$REMOTE_ROOT/nodes.tsv" 2>/dev/null || echo 0)"
@@ -995,6 +1136,11 @@ cmd_run() {
 		nodes="$(on "$name" "$ip" "awk 'END { print NR - 1 }' \"\$MACHINE_HOME/$REMOTE_ROOT/nodes.tsv\"")"
 	fi
 	[[ "$nodes" =~ ^[0-9]+$ ]] && ((nodes > 0)) || die "no started nodes on the workers (run start first)"
+	# How long publishing lasts: the regular announcements, the burst, the
+	# churned nodes' time down.
+	local span_ms=$(((FLAG_announcements - 1) * FLAG_interval_seconds * 1000))
+	if ((burst && burst_after_ms + burst_ms > span_ms)); then span_ms=$((burst_after_ms + burst_ms)); fi
+	if ((churn && churn_after_ms + churn_down_ms > span_ms)); then span_ms=$((churn_after_ms + churn_down_ms)); fi
 	# The machines power off and the watchdog deletes them at DEADLINE_MS
 	# (up's --ttl-minutes); fetch needs time before that. A run that cannot
 	# end in time is refused, and one that falls behind stops publishing
@@ -1008,19 +1154,28 @@ cmd_run() {
 		stop_ms=$((DEADLINE_MS - margin_ms))
 		# A dropped ssh call is tried again (cloud_retry), but never past here.
 		SSH_RETRY_UNTIL_MS="$stop_ms"
-		local planned_end=$(($(now_ms) + (FLAG_announcements - 1) * FLAG_interval_seconds * 1000 + FLAG_settle_seconds * 1000))
+		local planned_end=$(($(now_ms) + span_ms + FLAG_settle_seconds * 1000))
 		((planned_end <= stop_ms)) ||
-			die "$FLAG_announcements announcements $FLAG_interval_seconds s apart and $FLAG_settle_seconds s to settle would end after the machines' deadline less $margin_text for fetch ($((stop_ms > $(now_ms) ? (stop_ms - $(now_ms)) / 1000 : 0)) s from now). Nothing was published: publish fewer, or up a new run with a longer --ttl-minutes"
+			die "$FLAG_announcements announcements $FLAG_interval_seconds s apart (with the burst and churn asked for) and $FLAG_settle_seconds s to settle would end after the machines' deadline less $margin_text for fetch ($((stop_ms > $(now_ms) ? (stop_ms - $(now_ms)) / 1000 : 0)) s from now). Nothing was published: publish fewer, or up a new run with a longer --ttl-minutes"
+	fi
+	if ((churn)); then
+		churn_pick "$churn_pct" >"$RUN_DIR/churn.plan"
+		log "churn: will stop $(awk -F'\t' '{ n += split($3, a, ",") } END { print n }' "$RUN_DIR/churn.plan") of $((${#workers[@]} * nodes)) nodes ($churn_pct %) after $FLAG_churn_after_seconds s, for $FLAG_churn_down_seconds s: see $RUN_DIR/churn.plan"
 	fi
 	RUN_MAX_DEAD_ROUNDS="${LOADTEST_RUN_MAX_DEAD_ROUNDS:-3}"
-	local dead_rounds=0 round_pid="" round_out="$RUN_DIR/.round.out"
+	local dead_rounds=0 round_out="$RUN_DIR/.round.out"
+	round_pid="" churn_pid=""
+	# churn_state: 0 not yet (or no churn), 1 stopping, 2 down, 3 starting, 4 done.
+	local churn_state=0 churn_up_at=0
+	((churn)) || churn_state=4
 	# Collection runs in the background, so a slow round never holds back
 	# an announcement; a round still running when the next is due is
 	# skipped. If run stops early (an error, a signal), the round is
-	# killed with its ssh calls.
-	trap 'stop_round' EXIT
-	next_pub="$(now_ms)"
-	next_col="$next_pub"
+	# killed with its ssh calls, and so is a churn step.
+	trap 'stop_bg' EXIT
+	t0="$(now_ms)"
+	next_pub="$t0"
+	next_col="$t0"
 	end_ms=0
 	while :; do
 		now="$(now_ms)"
@@ -1034,31 +1189,46 @@ cmd_run() {
 			round_pid=""
 			die "stopped publishing at the machines' deadline less $margin_text for fetch, after $k of $FLAG_announcements announcements (publishing fell behind). fetch now, then run down"
 		fi
+		# Churn: stop, wait, start again; each step in the background.
+		if ((churn_state == 0 && now >= t0 + churn_after_ms)); then
+			while IFS=$'\t' read -r name ip list; do
+				for i in ${list//,/ }; do DOWN+="$name#$i "; done
+			done <"$RUN_DIR/churn.plan"
+			log "churn: stopping the nodes of $RUN_DIR/churn.plan"
+			churn_all stop-nodes &
+			churn_pid=$!
+			churn_up_at=$((now + churn_down_ms))
+			churn_state=1
+		elif ((churn_state == 1)) && ! kill -0 "$churn_pid" 2>/dev/null; then
+			wait "$churn_pid" 2>/dev/null || log "churn: stopping failed on a machine (see above)"
+			churn_pid=""
+			churn_state=2
+		elif ((churn_state == 2 && now >= churn_up_at)); then
+			log "churn: starting them again"
+			churn_all start-nodes &
+			churn_pid=$!
+			churn_state=3
+		elif ((churn_state == 3)) && ! kill -0 "$churn_pid" 2>/dev/null; then
+			wait "$churn_pid" 2>/dev/null || log "churn: starting again failed on a machine (see above)"
+			churn_pid=""
+			DOWN=" "
+			churn_state=4
+		fi
 		if ((k < FLAG_announcements && now >= next_pub)); then
 			k=$((k + 1))
-			w="${workers[$((RANDOM % ${#workers[@]}))]}"
-			IFS=$'\t' read -r name _ ip _ <<<"$w"
-			gene="lt-$RUN_ID-$k"
-			pub_node=$((RANDOM % nodes + 1))
-			host_cmd "$name" "$ip" announce --node "$pub_node" --gene "$gene" || log "announce $gene failed on $name"
-			# Look it up from a random machine, but never from the publishing
-			# node itself: a node does not count itself as a provider
-			# (crates/rotifer-core/src/p2p/discover.rs), so that search cannot
-			# find an announcement only its publisher holds yet.
-			other="${workers[$(((RANDOM % ${#workers[@]})))]}"
-			IFS=$'\t' read -r o_name _ o_ip _ <<<"$other"
-			id="$(on "$name" "$ip" "jq -r --arg g '$gene' 'select(.gene == \$g) | .geneId' \"\$MACHINE_HOME/$REMOTE_OUT/published.jsonl\" | tail -n 1" || true)"
-			if [[ "$id" =~ ^v2:[0-9a-f]{64}$ ]]; then
-				where=other
-				if [[ "$o_name" == "$name" ]]; then where=same; fi
-				if search_node="$(pick_search_node "$pub_node" "$nodes" "$where" "$RANDOM")"; then
-					host_cmd "$o_name" "$o_ip" search --node "$search_node" --gene-id "$id" || log "search $gene failed on $o_name"
-				else
-					log "search $gene skipped: the publisher is the only node on its machine"
-				fi
-			fi
+			publish_one regular "lt-$RUN_ID-$k" yes
 			next_pub=$((next_pub + FLAG_interval_seconds * 1000))
-			if ((k == FLAG_announcements)); then end_ms=$(($(now_ms) + FLAG_settle_seconds * 1000)); fi
+		fi
+		if ((bk < burst_n)); then
+			next_burst=$((t0 + burst_after_ms + bk * burst_ms / burst_n))
+			if (($(now_ms) >= next_burst)); then
+				bk=$((bk + 1))
+				publish_one burst "lt-$RUN_ID-burst-$bk" no
+				if ((bk == 1)); then log "burst: started"; elif ((bk == burst_n)); then log "burst: $bk published"; fi
+			fi
+		fi
+		if ((end_ms == 0 && k == FLAG_announcements && bk == burst_n && churn_state == 4)); then
+			end_ms=$(($(now_ms) + FLAG_settle_seconds * 1000))
 		fi
 		if ((now >= next_col)); then
 			if [[ -z "$round_pid" ]]; then
@@ -1082,6 +1252,8 @@ cmd_run() {
 	trap - EXIT
 	rm -f "$round_out"
 	printf 'run: %s announcement(s) published, collection ended\n' "$k"
+	if ((burst)); then printf 'run: burst: %s announcement(s) published\n' "$bk"; fi
+	if ((churn)); then printf 'run: churn: nodes of %s stopped and started again\n' "$RUN_DIR/churn.plan"; fi
 }
 
 cmd_fetch() {

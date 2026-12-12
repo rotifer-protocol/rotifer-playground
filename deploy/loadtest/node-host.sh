@@ -32,10 +32,29 @@ Commands (every flag shown is required unless marked optional):
       time of its process (RSS, and on Linux RssAnon and PSS), the P2P
       memory the node reports, and this machine's network byte counters.
       Appends to OUT/received.jsonl, OUT/status.jsonl, OUT/host.jsonl.
+      From /received only the announcements this node had not shown in an
+      earlier sample are written (the earliest receivedAtMs of each gene
+      and publisher), with bufferCount, how many /received held, and
+      seenBefore, how many of those an earlier sample showed: a 24-hour
+      run would otherwise write the whole buffer, up to 1024 entries, every
+      sample (T-252 step 2). What was shown is kept in OUT/.seen/.
 
-  announce --root DIR --machine NAME --node I --gene NAME --out DIR
+  announce --root DIR --machine NAME --node I --gene NAME --out DIR [--round R]
       Announce a fresh local gene from node I. Appends the time just before
-      the call (publishedAtMs) and the gene ID to OUT/published.jsonl.
+      the call (publishedAtMs) and the gene ID to OUT/published.jsonl, with
+      "round": R (regular when not given; loadtest.sh run's burst: burst).
+
+  stop-nodes --cli PATH --root DIR --machine NAME --nodes I,J,... --out DIR
+      Stop those nodes (loadtest.sh run's churn). Appends one line per node
+      to OUT/churn.jsonl: {"event": "stop", "atMs": time just before the
+      stop, "doneAtMs": when it returned}.
+
+  start-nodes --cli PATH --root DIR --machine NAME --nodes I,J,... --out DIR
+      Start those nodes again, each with its own HOME, port and node key
+      (same peer ID) and the bootstrap addresses start was given. Appends
+      {"event": "start", "atMs": just before the start, "readyAtMs": when
+      its /status answered (null when it did not within 30 s), "peerId"} to
+      OUT/churn.jsonl. Exits 1, naming them, when a node did not come back.
 
   search  --root DIR --machine NAME --node I --gene-id V2ID --out DIR
       Look V2ID up in the network from node I (DHT and gossip). Appends the
@@ -116,7 +135,8 @@ parse_flags() {
 			NO_BOOTSTRAP=1
 			shift
 			;;
-		--cli | --root | --machine | --count | --host | --first-port | --batch-size | --batch-pause | --out | --node | --gene | --gene-id)
+		--cli | --root | --machine | --count | --host | --first-port | --batch-size | --batch-pause | --out | --node | --gene | --gene-id | \
+			--round | --nodes)
 			[[ $# -ge 2 && "$2" != --* ]] || die "$1 needs a value"
 			local name="${1#--}"
 			name="${name//-/_}"
@@ -163,6 +183,20 @@ daemon_call() { # daemon_call <home> <method> <path> [json body]
 	fi
 }
 
+# wait_status HOME: print the node's peer ID once its /status answers;
+# fail after 30 s.
+wait_status() {
+	local peer
+	for _ in $(seq 1 60); do
+		if peer="$(daemon_call "$1" GET /status 2>/dev/null | jq -er '.peerId' 2>/dev/null)"; then
+			printf '%s\n' "$peer"
+			return 0
+		fi
+		sleep 0.5
+	done
+	return 1
+}
+
 cmd_start() {
 	parse_flags "$@"
 	require cli root machine count host first-port batch-size batch-pause
@@ -181,9 +215,12 @@ cmd_start() {
 	local tsv="$FLAG_root/nodes.tsv"
 	[[ ! -e "$tsv" ]] || die "$tsv exists: nodes were already started under --root $FLAG_root (stop them first)"
 
-	local i home port bargs=() peer addr ok
+	local i home port bargs=() peer addr
 	if ((${#BOOTSTRAP[@]})); then bargs=(--bootstrap "${BOOTSTRAP[@]}"); fi
 	printf 'machine\tnode\thome\tport\tpeerId\taddr\n' >"$tsv.tmp"
+	# What start-nodes needs to start a node again as it was.
+	printf '%s\n' "$FLAG_host" >"$FLAG_root/host"
+	printf '%s\n' ${BOOTSTRAP[@]+"${BOOTSTRAP[@]}"} >"$FLAG_root/bootstrap.list"
 	for ((i = 1; i <= FLAG_count; i++)); do
 		home="$(node_home "$i")"
 		port=$((FLAG_first_port + i - 1))
@@ -192,15 +229,7 @@ cmd_start() {
 			die "node $i: recording consent failed"
 		HOME="$home" "$FLAG_cli" network start --host "$FLAG_host" --port "$port" --no-mdns ${bargs[@]+"${bargs[@]}"} \
 			>"$home/start.log" 2>&1 || die "node $i: network start failed (see $home/start.log)"
-		ok=0
-		for _ in $(seq 1 60); do
-			if peer="$(daemon_call "$home" GET /status 2>/dev/null | jq -er '.peerId' 2>/dev/null)"; then
-				ok=1
-				break
-			fi
-			sleep 0.5
-		done
-		((ok)) || die "node $i: its daemon did not answer /status within 30 s (see $home/.rotifer/daemon.log)"
+		peer="$(wait_status "$home")" || die "node $i: its daemon did not answer /status within 30 s (see $home/.rotifer/daemon.log)"
 		addr="/ip4/${FLAG_host}/tcp/${port}/p2p/${peer}"
 		printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$FLAG_machine" "$i" "$home" "$port" "$peer" "$addr" >>"$tsv.tmp"
 		if ((i % FLAG_batch_size == 0 && i < FLAG_count)); then sleep "$FLAG_batch_pause"; fi
@@ -208,6 +237,22 @@ cmd_start() {
 	mv "$tsv.tmp" "$tsv"
 	printf 'started %s node(s) on %s; addresses in %s\n' "$FLAG_count" "$FLAG_machine" "$tsv"
 }
+
+# The jq program collect turns /received into one sample with: the entries
+# whose "geneId|publisher" is not a line of $seen, one per key, the one
+# with the earliest receivedAtMs (an entry without one, from an older addon,
+# sorts last); bufferCount, every entry /received held; and seenBefore, how
+# many of them an earlier sample showed. The node drops its oldest entries
+# first (node.rs push_bounded), so while one shown entry is still there,
+# nothing newer was dropped unseen; a full buffer with seenBefore 0 may have
+# lost arrivals between samples.
+NEW_ARRIVALS='($seen | split("\n") | map(select(. != "") | {key: ., value: true}) | from_entries) as $s
+	| (.announcements | length) as $count
+	| ([.announcements[] | select($s["\(.geneId)|\(.publisher)"] // false)] | length) as $before
+	| [.announcements[] | select(($s["\(.geneId)|\(.publisher)"] // false) | not)]
+	| group_by("\(.geneId)|\(.publisher)")
+	| map(sort_by(.receivedAtMs // 9e15) | .[0])
+	| {machine: $m, node: $n, peerId: $p, t: $t, ok: true, bufferCount: $count, seenBefore: $before, announcements: .}'
 
 # The started nodes, one "node<TAB>home<TAB>peerId" per line.
 # proc_mem_kb <pid>: "RSSANON PSS" in kB from /proc (Linux), each "null"
@@ -232,13 +277,18 @@ cmd_collect() {
 	need_tools
 	[[ -f "$FLAG_root/nodes.tsv" ]] || die "no $FLAG_root/nodes.tsv: start nodes under --root $FLAG_root first"
 	mkdir -p "$FLAG_out"
-	local node home peer t body pid ps_line rss cpu anon pss
+	local node home peer t body pid ps_line rss cpu anon pss seen line
+	mkdir -p "$FLAG_out/.seen"
 	while IFS=$'\t' read -r node home peer; do
 		t="$(now_ms)"
 		if body="$(daemon_call "$home" GET /received 2>/dev/null)" && jq -e '.announcements' >/dev/null 2>&1 <<<"$body"; then
-			jq -c --arg m "$FLAG_machine" --argjson n "$node" --arg p "$peer" --argjson t "$t" \
-				'{machine: $m, node: $n, peerId: $p, t: $t, ok: true, announcements: .announcements}' <<<"$body" \
-				>>"$FLAG_out/received.jsonl"
+			# Only what this node has not shown before; then remember it.
+			seen="$FLAG_out/.seen/node-$node"
+			[[ -f "$seen" ]] || : >"$seen"
+			line="$(jq -c --arg m "$FLAG_machine" --argjson n "$node" --arg p "$peer" --argjson t "$t" --rawfile seen "$seen" \
+				"$NEW_ARRIVALS" <<<"$body")" || die "node $node: could not read its /received"
+			printf '%s\n' "$line" >>"$FLAG_out/received.jsonl"
+			jq -r '.announcements[] | "\(.geneId)|\(.publisher)"' <<<"$line" >>"$seen"
 		else
 			jq -nc --arg m "$FLAG_machine" --argjson n "$node" --arg p "$peer" --argjson t "$t" \
 				'{machine: $m, node: $n, peerId: $p, t: $t, ok: false}' >>"$FLAG_out/received.jsonl"
@@ -290,6 +340,8 @@ node_line() { # node_line <i>: "home<TAB>peerId" of node i
 cmd_announce() {
 	parse_flags "$@"
 	require root machine node gene out
+	FLAG_round="${FLAG_round:-regular}"
+	[[ "$FLAG_round" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die "--round must be lowercase letters, digits and dashes, got '$FLAG_round'"
 	[[ "$FLAG_gene" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || die "--gene must be lowercase letters, digits and dashes, got '$FLAG_gene'"
 	need_tools
 	mkdir -p "$FLAG_out"
@@ -313,7 +365,8 @@ cmd_announce() {
 	t1="$(now_ms)"
 	jq -e '.geneId' >/dev/null 2>&1 <<<"$body" || die "node $FLAG_node: announce failed: $(jq -r '.error // .' <<<"$body")"
 	jq -c --arg m "$FLAG_machine" --argjson n "$FLAG_node" --arg p "$peer" --arg g "$FLAG_gene" --argjson t0 "$t0" --argjson t1 "$t1" \
-		'{machine: $m, node: $n, peerId: $p, gene: $g, geneId: .geneId, publishedAtMs: $t0, answeredAtMs: $t1, report: (.report // null)}' \
+		--arg r "$FLAG_round" \
+		'{machine: $m, node: $n, peerId: $p, gene: $g, round: $r, geneId: .geneId, publishedAtMs: $t0, answeredAtMs: $t1, report: (.report // null)}' \
 		<<<"$body" >>"$FLAG_out/published.jsonl"
 }
 
@@ -349,6 +402,68 @@ cmd_stop() {
 		HOME="$home" "$FLAG_cli" network stop >/dev/null 2>&1 || true
 	done < <(started_nodes)
 	printf 'stopped the nodes under %s\n' "$FLAG_root"
+}
+
+# node_list: FLAG_nodes ("1,4,7") as lines, each a started node.
+node_list() {
+	[[ "$FLAG_nodes" =~ ^[0-9]+(,[0-9]+)*$ ]] || die "--nodes must be node numbers separated by commas, got '$FLAG_nodes'"
+	local i
+	for i in ${FLAG_nodes//,/ }; do
+		node_line "$i" >/dev/null
+		printf '%s\n' "$i"
+	done
+}
+
+cmd_stop_nodes() {
+	parse_flags "$@"
+	require cli root machine nodes out
+	need_tools
+	mkdir -p "$FLAG_out"
+	local i home peer t0 t1 list
+	list="$(node_list)" || exit 1
+	for i in $list; do
+		IFS=$'\t' read -r home peer <<<"$(node_line "$i")"
+		t0="$(now_ms)"
+		HOME="$home" "$FLAG_cli" network stop >/dev/null 2>&1 || true
+		t1="$(now_ms)"
+		jq -nc --arg m "$FLAG_machine" --argjson n "$i" --arg p "$peer" --argjson t0 "$t0" --argjson t1 "$t1" \
+			'{machine: $m, node: $n, peerId: $p, event: "stop", atMs: $t0, doneAtMs: $t1}' >>"$FLAG_out/churn.jsonl"
+	done
+	printf 'stopped node(s) %s on %s\n' "$FLAG_nodes" "$FLAG_machine"
+}
+
+cmd_start_nodes() {
+	parse_flags "$@"
+	require cli root machine nodes out
+	need_tools
+	[[ -x "$FLAG_cli" ]] || die "--cli $FLAG_cli is not an executable file"
+	[[ -f "$FLAG_root/host" && -f "$FLAG_root/bootstrap.list" ]] ||
+		die "no $FLAG_root/host or bootstrap.list: these nodes were started by an older node-host.sh"
+	mkdir -p "$FLAG_out"
+	local i home peer port t0 ready now_peer host list bargs=() b failed=()
+	host="$(cat "$FLAG_root/host")"
+	while IFS= read -r b; do if [[ -n "$b" ]]; then bargs+=("$b"); fi; done <"$FLAG_root/bootstrap.list"
+	if ((${#bargs[@]})); then bargs=(--bootstrap "${bargs[@]}"); fi
+	list="$(node_list)" || exit 1
+	for i in $list; do
+		IFS=$'\t' read -r home peer <<<"$(node_line "$i")"
+		port="$(awk -F'\t' -v i="$i" 'NR > 1 && $2 == i { print $4 }' "$FLAG_root/nodes.tsv")"
+		t0="$(now_ms)"
+		ready=null now_peer=""
+		if HOME="$home" "$FLAG_cli" network start --host "$host" --port "$port" --no-mdns ${bargs[@]+"${bargs[@]}"} \
+			>>"$home/start.log" 2>&1 && now_peer="$(wait_status "$home")"; then
+			ready="$(now_ms)"
+		else
+			failed+=("$i")
+		fi
+		jq -nc --arg m "$FLAG_machine" --argjson n "$i" --arg p "${now_peer:-$peer}" --argjson t0 "$t0" --argjson r "$ready" \
+			'{machine: $m, node: $n, peerId: $p, event: "start", atMs: $t0, readyAtMs: $r}' >>"$FLAG_out/churn.jsonl"
+		if [[ -n "$now_peer" && "$now_peer" != "$peer" ]]; then
+			printf 'node-host.sh: node %s came back as %s, not %s (its node key changed)\n' "$i" "$now_peer" "$peer" >&2
+		fi
+	done
+	((${#failed[@]} == 0)) || die "node(s) ${failed[*]} on $FLAG_machine did not come back within 30 s (see their start.log and .rotifer/daemon.log)"
+	printf 'started node(s) %s on %s again\n' "$FLAG_nodes" "$FLAG_machine"
 }
 
 # connected: "CONNECTED TOTAL": how many started nodes have at least one
@@ -449,8 +564,8 @@ cmd_diag() {
 }
 
 case "${1:-}" in
-start | collect | announce | search | stop | connected | probe | diag)
-	c="$1"
+start | collect | announce | search | stop | connected | probe | diag | stop-nodes | start-nodes)
+	c="${1//-/_}"
 	shift
 	"cmd_$c" "$@"
 	;;

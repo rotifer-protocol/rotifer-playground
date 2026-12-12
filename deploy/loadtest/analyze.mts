@@ -26,6 +26,25 @@
  * such a search finds nothing by design; loadtest.sh no longer picks it, but
  * runs before that fix (b3-0i: 12 of 120) did.
  *
+ * Burst: announcements marked "round": "burst" (loadtest.sh run's
+ * --burst-*) get their own broadcast row, with how long the burst took.
+ *
+ * Churn (loadtest.sh run's --churn-*): each machine's churn.jsonl says when
+ * each stopped node stopped and when its /status answered again. A node is
+ * not expected to receive an announcement published while it was down, or
+ * up to the P90 budget (5 s) before it stopped: those pairs are counted as
+ * offline, not missing. Recovery: R is when the last stopped node answered
+ * again. Over the announcements published from R to R + 20 minutes, the
+ * first one from which all the rest, taken together, meet the broadcast
+ * criterion (P90 < 5 s, none missing) marks recovery; the report gives its
+ * time after R and compares it with the plan's 10 minutes (a draft value).
+ * Samples that failed while their node was down on purpose are counted
+ * apart, not as failures.
+ *
+ * Size: collection writes only the announcements a node had not shown
+ * before (node-host.sh collect), and the files are read line by line,
+ * keeping only the fields used here, so a 24-hour run of 305 nodes fits.
+ *
  * Memory: RFC §9.1's 50 MB covers the routing table, message cache and DHT
  * store, so that is what is judged: the `memory` each node reports in
  * /status (the routing table by its reserved capacity, about 1.7 MB even
@@ -36,8 +55,9 @@
  * RssAnon and PSS) holds all of those; it is reported, not compared with
  * the budget.
  */
-import { mkdirSync, readFileSync, readdirSync, existsSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readSync, readdirSync, existsSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 
 /** P2P RFC §9.1 budgets. */
@@ -53,12 +73,22 @@ export const BUDGETS = {
 /** The /received buffer size (node.rs MAX_RECEIVED_MESSAGES). */
 export const RECEIVED_BUFFER = 1024;
 
+/**
+ * Churn recovery: the plan's §4 ④ "within 10 minutes" (a draft value), and
+ * how far after the restart announcements are looked at.
+ */
+export const RECOVERY = { deadlineMs: 600_000, horizonMs: 1_200_000 } as const;
+
 export interface ReceivedSample {
   machine: string;
   node: number;
   peerId: string;
   t: number;
   ok: boolean;
+  /** How many entries /received held; absent from collections before T-252 step 2, which wrote them all. */
+  bufferCount?: number;
+  /** How many of those an earlier sample showed; absent before T-252 step 2. */
+  seenBefore?: number;
   announcements?: { geneId: string; publisher: string; receivedAtMs?: number }[];
 }
 export interface StatusSample {
@@ -91,6 +121,19 @@ export interface Published {
   publishedAtMs: number;
   /** When the publish call returned, on the same machine's clock. */
   answeredAtMs?: number;
+  /** "regular" or "burst"; absent before T-252 step 2 (regular). */
+  round?: string;
+}
+/** One line of a machine's churn.jsonl (node-host.sh stop-nodes / start-nodes), on that machine's clock. */
+export interface Churn {
+  machine: string;
+  node: number;
+  peerId?: string;
+  event: "stop" | "start";
+  atMs: number;
+  doneAtMs?: number;
+  /** start: when its /status answered again; null when it did not. */
+  readyAtMs?: number | null;
 }
 export interface Search {
   machine: string;
@@ -113,6 +156,7 @@ export interface Records {
   published: Published[];
   search: Search[];
   clocks: Clock[];
+  churn?: Churn[];
 }
 
 /** Nearest-rank percentile, p in (0, 100]; null for no values. */
@@ -121,6 +165,21 @@ export function percentile(values: number[], p: number): number | null {
   const sorted = [...values].sort((a, b) => a - b);
   const rank = Math.ceil((p / 100) * sorted.length);
   return sorted[Math.min(sorted.length, Math.max(1, rank)) - 1];
+}
+
+/**
+ * Largest and smallest of a list, by a loop: Math.max(...list) overflows the
+ * stack past about 100 000 values, and a 24-hour run has about 760 000 delays.
+ */
+export function maxOf(values: number[]): number {
+  let m = -Infinity;
+  for (const v of values) if (v > m) m = v;
+  return m;
+}
+export function minOf(values: number[]): number {
+  let m = Infinity;
+  for (const v of values) if (v < m) m = v;
+  return m;
 }
 
 function median(values: number[]): number | null {
@@ -172,7 +231,39 @@ export interface Report {
     budgetP90Ms: number;
     pass: boolean | null;
     bufferFullSamples: number;
+    /** Pairs left out because the node was down on purpose (churn). */
+    offlinePairs: number;
   };
+  /** The burst round's announcements alone; null when there was none. */
+  burst: {
+    announcements: number;
+    /** First to last publication of the burst. */
+    seconds: number;
+    pairsExpected: number;
+    missing: number;
+    missingRatio: number | null;
+    p90Ms: number | null;
+    maxMs: number | null;
+    pass: boolean | null;
+  } | null;
+  /** Nodes stopped and started again; null when none was. */
+  churn: {
+    nodesStopped: number;
+    nodesTotal: number;
+    /** Stopped nodes whose /status never answered again. */
+    notBack: number;
+    /** First stop to the last node answering again. */
+    downSeconds: number | null;
+    /** From the last node answering again to the first announcement from which the criterion holds. */
+    recoverySeconds: number | null;
+    /** The first announcement after the restart, for scale: recovery cannot be measured finer. */
+    firstAnnouncementAfterSeconds: number | null;
+    announcementsAfter: number;
+    deadlineSeconds: number;
+    pass: boolean | null;
+    /** Samples that failed while their node was stopped on purpose: not counted in crashes.failedSamples. */
+    plannedDownSamples: number;
+  } | null;
   memory: {
     /** Routing table + message caches + DHT store, the RFC's 50 MB: max over nodes and samples. */
     p2pMaxMB: number | null;
@@ -198,6 +289,7 @@ export interface Report {
     /** Searches run on the publishing node itself, left out of the numbers above. */
     sameNode: { count: number; found: number };
   };
+  /** failedSamples leaves out those taken while their node was down on purpose (churn.plannedDownSamples). */
   crashes: { nodesDown: string[]; failedSamples: number };
   clocks: Record<string, number>;
   clockCheck: {
@@ -218,13 +310,15 @@ export function analyze(r: Records, note: string | null = null): Report {
   for (const [m, v] of byMachine) offsets[m] = Math.round(median(v) ?? 0);
   const onOrchestrator = (machine: string, t: number) => t - (offsets[machine] ?? 0);
 
-  // Who was there, and when it answered.
-  const okTimes = new Map<string, number[]>();
-  const peerOf = new Map<string, string>();
+  // Who was there: each node's first and last answered sample.
+  const okFrom = new Map<string, number>();
+  const okTo = new Map<string, number>();
   for (const s of r.received) {
+    if (!s.ok) continue;
     const k = nodeKey(s.machine, s.node);
-    peerOf.set(k, s.peerId);
-    if (s.ok) okTimes.set(k, [...(okTimes.get(k) ?? []), onOrchestrator(s.machine, s.t)]);
+    const t = onOrchestrator(s.machine, s.t);
+    if (!okFrom.has(k) || t < okFrom.get(k)!) okFrom.set(k, t);
+    if (!okTo.has(k) || t > okTo.get(k)!) okTo.set(k, t);
   }
 
   // Earliest arrival per (receiver, gene, publisher).
@@ -232,7 +326,11 @@ export function analyze(r: Records, note: string | null = null): Report {
   let bufferFullSamples = 0;
   for (const s of r.received) {
     if (!s.ok || !s.announcements) continue;
-    if (s.announcements.length >= RECEIVED_BUFFER) bufferFullSamples++;
+    // A full buffer may have dropped arrivals between samples, unless it
+    // still holds one an earlier sample showed: the node drops its oldest
+    // first, so nothing newer than that one was dropped. Collections before
+    // step 2 do not say: any full buffer counts.
+    if ((s.bufferCount ?? s.announcements.length) >= RECEIVED_BUFFER && (s.seenBefore ?? 0) === 0) bufferFullSamples++;
     for (const a of s.announcements) {
       if (typeof a.receivedAtMs !== "number") continue;
       const k = `${nodeKey(s.machine, s.node)}|${a.geneId}|${a.publisher}`;
@@ -241,25 +339,112 @@ export function analyze(r: Records, note: string | null = null): Report {
     }
   }
 
-  // Each announcement against every other node that was up at the time:
-  // answered at or before the publication and again at or after it.
-  const delays: number[] = [];
-  const negative: number[] = [];
-  let expected = 0;
-  let missing = 0;
-  for (const p of r.published) {
-    const published = onOrchestrator(p.machine, p.publishedAtMs);
-    for (const [k, times] of okTimes) {
-      if (k === nodeKey(p.machine, p.node)) continue;
-      if (!(times.some((t) => t <= published) && times.some((t) => t >= published))) continue;
-      expected++;
-      const at = arrival.get(`${k}|${p.geneId}|${p.peerId}`);
-      if (at === undefined) missing++;
-      else if (at < published) negative.push(at - published);
-      else delays.push(at - published);
+  // Churn: each stopped node's time down, [stop, answered again] on the
+  // orchestrator's clock (Infinity when it never answered again).
+  const down = new Map<string, [number, number][]>();
+  const open = new Map<string, number>();
+  let notBack = 0;
+  for (const c of [...(r.churn ?? [])].map((c) => ({ ...c, at: onOrchestrator(c.machine, c.atMs) })).sort((x, y) => x.at - y.at)) {
+    const k = nodeKey(c.machine, c.node);
+    if (c.event === "stop") {
+      if (!open.has(k)) open.set(k, c.at);
+    } else if (open.has(k)) {
+      const to = typeof c.readyAtMs === "number" ? onOrchestrator(c.machine, c.readyAtMs) : Infinity;
+      down.set(k, [...(down.get(k) ?? []), [open.get(k)!, to]]);
+      open.delete(k);
+      if (to === Infinity) notBack++;
     }
   }
-  const p90 = percentile(delays, 90);
+  for (const [k, from] of open) {
+    down.set(k, [...(down.get(k) ?? []), [from, Infinity]]);
+    notBack++;
+  }
+  // Down at a publication, or within the P90 budget after it.
+  const offlineAt = (k: string, published: number) =>
+    (down.get(k) ?? []).some(([from, to]) => published >= from - BUDGETS.broadcastP90Ms && published <= to);
+
+  // Each announcement against every other node that was up at the time:
+  // answered at or before the publication and again at or after it, and not
+  // down on purpose then.
+  const pubAt = (p: Published) => onOrchestrator(p.machine, p.publishedAtMs);
+  const broadcastOf = (pubs: Published[]) => {
+    const delays: number[] = [];
+    const negative: number[] = [];
+    let expected = 0;
+    let missing = 0;
+    let offline = 0;
+    for (const p of pubs) {
+      const published = pubAt(p);
+      for (const [k, from] of okFrom) {
+        if (k === nodeKey(p.machine, p.node)) continue;
+        if (!(from <= published && okTo.get(k)! >= published)) continue;
+        if (offlineAt(k, published)) {
+          offline++;
+          continue;
+        }
+        expected++;
+        const at = arrival.get(`${k}|${p.geneId}|${p.peerId}`);
+        if (at === undefined) missing++;
+        else if (at < published) negative.push(at - published);
+        else delays.push(at - published);
+      }
+    }
+    const p90 = percentile(delays, 90);
+    return {
+      expected,
+      missing,
+      offline,
+      delays,
+      negative,
+      p90,
+      max: delays.length ? maxOf(delays) : null,
+      pass: p90 === null ? null : p90 < BUDGETS.broadcastP90Ms && missing === 0,
+    };
+  };
+  const all = broadcastOf(r.published);
+  const { delays, negative, expected, missing } = all;
+  const p90 = all.p90;
+
+  const burstPubs = r.published.filter((p) => p.round === "burst");
+  const burstTimes = burstPubs.map(pubAt);
+  const burstB = burstPubs.length ? broadcastOf(burstPubs) : null;
+
+  // Recovery after churn.
+  let churnReport: Report["churn"] = null;
+  if (down.size) {
+    const allBack = notBack === 0;
+    const firstStop = minOf([...down.values()].flat().map(([from]) => from));
+    const restart = allBack ? maxOf([...down.values()].flat().map(([, to]) => to)) : null;
+    let recovery: number | null = null;
+    let firstAfter: number | null = null;
+    let after: Published[] = [];
+    if (restart !== null) {
+      after = r.published
+        .filter((p) => pubAt(p) >= restart && pubAt(p) <= restart + RECOVERY.horizonMs)
+        .sort((x, y) => pubAt(x) - pubAt(y));
+      if (after.length) firstAfter = pubAt(after[0]) - restart;
+      for (let i = 0; i < after.length; i++) {
+        const b = broadcastOf(after.slice(i));
+        if (b.expected > 0 && b.pass) {
+          recovery = pubAt(after[i]) - restart;
+          break;
+        }
+      }
+    }
+    const nodesTotal = new Set([...okFrom.keys(), ...down.keys()]).size;
+    churnReport = {
+      nodesStopped: down.size,
+      nodesTotal,
+      notBack,
+      downSeconds: restart === null ? null : Math.round((restart - firstStop) / 100) / 10,
+      recoverySeconds: recovery === null ? null : Math.round(recovery / 100) / 10,
+      firstAnnouncementAfterSeconds: firstAfter === null ? null : Math.round(firstAfter / 100) / 10,
+      announcementsAfter: after.length,
+      deadlineSeconds: RECOVERY.deadlineMs / 1000,
+      pass: restart === null ? false : after.length === 0 ? null : recovery !== null && recovery <= RECOVERY.deadlineMs,
+      plannedDownSamples: 0,
+    };
+  }
 
   // Memory and CPU per node, from consecutive status samples.
   const perNode = new Map<string, StatusSample[]>();
@@ -275,11 +460,17 @@ export function analyze(r: Records, note: string | null = null): Report {
   let maxConn: number | null = null;
   const cpuPercents: number[] = [];
   let failedSamples = 0;
+  let plannedDownSamples = 0;
   const nodesDown: string[] = [];
   for (const [k, samples] of perNode) {
     samples.sort((a, b) => a.t - b.t);
     const ok = samples.filter((s) => s.ok);
-    failedSamples += samples.length - ok.length;
+    for (const s of samples) {
+      if (s.ok) continue;
+      const t = onOrchestrator(s.machine, s.t);
+      if ((down.get(k) ?? []).some(([from, to]) => t >= from && t <= to)) plannedDownSamples++;
+      else failedSamples++;
+    }
     if (samples.length > 0 && !samples[samples.length - 1].ok) nodesDown.push(k);
     const mem: [number, number][] = [];
     const p2p: [number, number][] = [];
@@ -351,7 +542,7 @@ export function analyze(r: Records, note: string | null = null): Report {
 
   return {
     note,
-    nodes: okTimes.size,
+    nodes: okFrom.size,
     machines: new Set(r.received.map((s) => s.machine)).size,
     announcements: r.published.length,
     broadcast: {
@@ -360,11 +551,23 @@ export function analyze(r: Records, note: string | null = null): Report {
       missing,
       missingRatio: expected === 0 ? null : round(missing / expected, 4),
       p90Ms: p90,
-      maxMs: delays.length ? Math.max(...delays) : null,
+      maxMs: delays.length ? maxOf(delays) : null,
       budgetP90Ms: BUDGETS.broadcastP90Ms,
       pass: p90 === null ? null : p90 < BUDGETS.broadcastP90Ms && missing === 0,
       bufferFullSamples,
+      offlinePairs: all.offline,
     },
+    burst: burstB && {
+      announcements: burstPubs.length,
+      seconds: Math.round((maxOf(burstTimes) - minOf(burstTimes)) / 100) / 10,
+      pairsExpected: burstB.expected,
+      missing: burstB.missing,
+      missingRatio: burstB.expected === 0 ? null : round(burstB.missing / burstB.expected, 4),
+      p90Ms: burstB.p90,
+      maxMs: burstB.max,
+      pass: burstB.pass,
+    },
+    churn: churnReport && { ...churnReport, plannedDownSamples },
     memory: {
       p2pMaxMB: round(p2pMax),
       p2pEstimatedMB: round(p2pEstimated),
@@ -380,13 +583,13 @@ export function analyze(r: Records, note: string | null = null): Report {
     },
     cpu: {
       medianPercent: round(cpuMedian),
-      maxPercent: round(cpuPercents.length ? Math.max(...cpuPercents) : null),
+      maxPercent: round(cpuPercents.length ? maxOf(cpuPercents) : null),
       budgetPercent: BUDGETS.idleCpuPercent,
       pass: cpuMedian === null ? null : cpuMedian < BUDGETS.idleCpuPercent,
     },
     bandwidth: {
       medianKBps: round(bwMedian),
-      maxKBps: round(kbps.length ? Math.max(...kbps) : null),
+      maxKBps: round(kbps.length ? maxOf(kbps) : null),
       budgetKBps: BUDGETS.bandwidthKBps,
       pass: bwMedian === null ? null : bwMedian < BUDGETS.bandwidthKBps,
     },
@@ -404,34 +607,86 @@ export function analyze(r: Records, note: string | null = null): Report {
     clocks: offsets,
     clockCheck: {
       arrivalsBeforePublication: negative.length,
-      mostNegativeMs: negative.length ? Math.min(...negative) : null,
+      mostNegativeMs: negative.length ? minOf(negative) : null,
       backwardReadings,
       trusted: negative.length === 0 && backwardReadings === 0,
     },
   };
 }
 
-function readJsonl<T>(path: string): T[] {
-  if (!existsSync(path)) return [];
-  return readFileSync(path, "utf-8")
-    .split("\n")
-    .filter((l) => l.trim() !== "")
-    .map((l) => JSON.parse(l) as T);
+/** Each non-empty line of a file, read 1 MB at a time: a whole 24-hour file may not fit in one string. */
+function* lines(path: string): Generator<string> {
+  const fd = openSync(path, "r");
+  try {
+    const buf = Buffer.alloc(1 << 20);
+    const decoder = new StringDecoder("utf8");
+    let rest = "";
+    for (let n = readSync(fd, buf, 0, buf.length, null); n > 0; n = readSync(fd, buf, 0, buf.length, null)) {
+      const parts = (rest + decoder.write(buf.subarray(0, n))).split("\n");
+      rest = parts.pop() ?? "";
+      for (const l of parts) if (l.trim() !== "") yield l;
+    }
+    rest += decoder.end();
+    if (rest.trim() !== "") yield rest;
+  } finally {
+    closeSync(fd);
+  }
 }
+
+/** A JSONL file's records, each cut down by keep to the fields used here. */
+function readJsonl<T>(path: string, keep: (v: any) => T = (v) => v as T): T[] {
+  if (!existsSync(path)) return [];
+  const out: T[] = [];
+  for (const l of lines(path)) out.push(keep(JSON.parse(l)));
+  return out;
+}
+
+const keepReceived = (v: any): ReceivedSample => ({
+  machine: v.machine,
+  node: v.node,
+  peerId: v.peerId,
+  t: v.t,
+  ok: v.ok,
+  ...(typeof v.bufferCount === "number" ? { bufferCount: v.bufferCount } : {}),
+  ...(typeof v.seenBefore === "number" ? { seenBefore: v.seenBefore } : {}),
+  ...(Array.isArray(v.announcements)
+    ? { announcements: v.announcements.map((a: any) => ({ geneId: a.geneId, publisher: a.publisher, receivedAtMs: a.receivedAtMs })) }
+    : {}),
+});
+const keepStatus = (v: any): StatusSample => ({
+  machine: v.machine,
+  node: v.node,
+  t: v.t,
+  ok: v.ok,
+  rssKb: v.rssKb,
+  rssAnonKb: v.rssAnonKb,
+  pssKb: v.pssKb,
+  p2pMemory:
+    v.p2pMemory && typeof v.p2pMemory.totalBytes === "number"
+      ? { totalBytes: v.p2pMemory.totalBytes, messageCache: { gossipBytesEstimate: v.p2pMemory.messageCache?.gossipBytesEstimate ?? 0 } }
+      : null,
+  cpuSeconds: v.cpuSeconds,
+  connections: v.connections ? { inbound: v.connections.inbound, outbound: v.connections.outbound } : null,
+});
 
 /** Every machine directory's records, plus clocks.jsonl at the top. */
 export function readResults(dir: string): Records {
-  const r: Records = { received: [], status: [], host: [], published: [], search: [], clocks: [] };
+  const r: Records = { received: [], status: [], host: [], published: [], search: [], clocks: [], churn: [] };
+  // push(...big) overflows the stack past about 100 000 items: concat.
+  const add = <T,>(to: T[], from: T[]) => {
+    for (const x of from) to.push(x);
+  };
   for (const entry of readdirSync(dir)) {
     const sub = join(dir, entry);
     if (!statSync(sub).isDirectory()) continue;
-    r.received.push(...readJsonl<ReceivedSample>(join(sub, "received.jsonl")));
-    r.status.push(...readJsonl<StatusSample>(join(sub, "status.jsonl")));
-    r.host.push(...readJsonl<HostSample>(join(sub, "host.jsonl")));
-    r.published.push(...readJsonl<Published>(join(sub, "published.jsonl")));
-    r.search.push(...readJsonl<Search>(join(sub, "search.jsonl")));
+    add(r.received, readJsonl(join(sub, "received.jsonl"), keepReceived));
+    add(r.status, readJsonl(join(sub, "status.jsonl"), keepStatus));
+    add(r.host, readJsonl<HostSample>(join(sub, "host.jsonl")));
+    add(r.published, readJsonl<Published>(join(sub, "published.jsonl")));
+    add(r.search, readJsonl<Search>(join(sub, "search.jsonl")));
+    add(r.churn!, readJsonl<Churn>(join(sub, "churn.jsonl")));
   }
-  r.clocks.push(...readJsonl<Clock>(join(dir, "clocks.jsonl")));
+  add(r.clocks, readJsonl<Clock>(join(dir, "clocks.jsonl")));
   return r;
 }
 
@@ -453,6 +708,24 @@ export function markdown(rep: Report): string {
     "|---|---|---|---|",
     `| Broadcast, arrival − publication, P90 | ${b.p90Ms ?? "–"} ms (max ${b.maxMs ?? "–"} ms) | < ${b.budgetP90Ms} ms, none missing | ${verdict(b.pass)}${clockNote} |`,
     `| Broadcast, missing | ${b.missing} of ${b.pairsExpected} (${b.missingRatio ?? "–"}) | 0 | |`,
+    ...(rep.burst
+      ? [
+          `| Burst: ${rep.burst.announcements} announcements in ${rep.burst.seconds} s, P90 (missing) | ${rep.burst.p90Ms ?? "–"} ms (max ${rep.burst.maxMs ?? "–"} ms; missing ${rep.burst.missing} of ${rep.burst.pairsExpected}) | < ${b.budgetP90Ms} ms, none missing | ${verdict(rep.burst.pass)}${clockNote} |`,
+        ]
+      : []),
+    ...(rep.churn
+      ? [
+          `| Churn: ${rep.churn.nodesStopped} of ${rep.churn.nodesTotal} nodes stopped for ${rep.churn.downSeconds ?? "–"} s; broadcast criterion holds again after restart | ${
+            rep.churn.notBack
+              ? `${rep.churn.notBack} node(s) never came back`
+              : rep.churn.recoverySeconds !== null
+                ? `${rep.churn.recoverySeconds} s`
+                : rep.churn.announcementsAfter
+                  ? `not within ${RECOVERY.horizonMs / 60_000} min`
+                  : "no announcement after restart"
+          } (first announcement after restart at ${rep.churn.firstAnnouncementAfterSeconds ?? "–"} s; ${rep.churn.announcementsAfter} in the next ${RECOVERY.horizonMs / 60_000} min) | ≤ ${rep.churn.deadlineSeconds} s (draft) | ${verdict(rep.churn.pass)} |`,
+        ]
+      : []),
     `| P2P memory per node, max (routing table + message caches + DHT store) | ${m.p2pMaxMB ?? "–"} MB (slope ${m.p2pMaxSlopeMBPerHour ?? "–"} MB/h) | < ${m.budgetMB} MB | ${verdict(m.pass)} |`,
     `| — of which estimated (GossipSub's caches) | ${m.p2pEstimatedMB ?? "–"} MB | | |`,
     `| Process memory per node, max: RSS / RssAnon / PSS | ${m.process.rssMaxMB ?? "–"} / ${unavailable(m.process.rssAnonMaxMB)} / ${unavailable(m.process.pssMaxMB)} MB (RSS slope ${m.process.rssMaxSlopeMBPerHour ?? "–"} MB/h) | not budgeted | report only |`,
@@ -462,8 +735,15 @@ export function markdown(rep: Report): string {
     `| Search latency, P50 (found ${rep.search.found} of ${rep.search.count}) | ${rep.search.p50Ms ?? "–"} ms | < ${rep.search.budgetP50Ms} ms | ${verdict(rep.search.pass)} |`,
     "",
     `Searches run on the publishing node itself, left out of the search row (a node does not count itself as a provider): ${rep.search.sameNode.count} (found ${rep.search.sameNode.found}).`,
-    `Nodes down at their last sample: ${rep.crashes.nodesDown.length ? rep.crashes.nodesDown.join(", ") : "none"}; failed samples: ${rep.crashes.failedSamples}.`,
-    `Samples with a full /received buffer (${RECEIVED_BUFFER}; arrivals may have been lost between samples): ${b.bufferFullSamples}.`,
+    `Nodes down at their last sample: ${rep.crashes.nodesDown.length ? rep.crashes.nodesDown.join(", ") : "none"}; failed samples: ${rep.crashes.failedSamples}${
+      rep.churn?.plannedDownSamples ? ` (and ${rep.churn.plannedDownSamples} while their node was stopped on purpose)` : ""
+    }.`,
+    ...(rep.churn
+      ? [
+          `Churn: an announcement is not expected at a node that was stopped when it was published, or within ${b.budgetP90Ms / 1000} s after: ${b.offlinePairs} such pair(s) left out of the broadcast rows. Recovery is the time from the last stopped node answering again to the first announcement from which every later one in the next ${RECOVERY.horizonMs / 60_000} min, taken together, meets the broadcast criterion; it cannot be finer than the gap to the first announcement after the restart.`,
+        ]
+      : []),
+    `Samples with a full /received buffer (${RECEIVED_BUFFER}) holding nothing an earlier sample showed (arrivals may have been lost between samples): ${b.bufferFullSamples}.`,
     `Clock check: ${c.arrivalsBeforePublication} arrival(s) earlier than their publication${
       c.mostNegativeMs === null ? "" : ` (most −${-c.mostNegativeMs} ms)`
     }, left out of P90 and max; ${c.backwardReadings} same-machine reading pair(s) went backwards${

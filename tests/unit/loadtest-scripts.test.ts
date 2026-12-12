@@ -1590,6 +1590,75 @@ describe("cloud runs past up (fake ssh)", () => {
     for (const [p, s] of pairs) expect(s, `announced on node ${p}, searched on node ${s}`).not.toBe(p);
   }, 60_000);
 
+  describe("run's burst and churn (T-252 step 2)", () => {
+    const burstChurn = [
+      "--burst-announcements", "5", "--burst-seconds", "2", "--burst-after-seconds", "1",
+      "--churn-percent", "20", "--churn-down-seconds", "3", "--churn-after-seconds", "1",
+    ];
+    const runArgs = (dir: string, extra: string[]) => [
+      "run", "--run-dir", dir, "--announcements", "6", "--interval-seconds", "1", "--collect-seconds", "30", "--settle-seconds", "0", ...extra,
+    ];
+    const arg = (s: string, name: string) => s.match(new RegExp(`'--${name}' '([^']*)'`))?.[1];
+
+    it("publishes the burst beside the regular ones, stops 20 % of the nodes and starts them again, and uses none while down", () => {
+      const { dir, log, env } = cloudRun("run-burst-churn", "CLI=/usr/local/bin/rotifer\n");
+      const r = sh("loadtest.sh", runArgs(dir, burstChurn), { ...env, FAKE_NODES: "10" });
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain("run: 6 announcement(s) published");
+      expect(r.out).toContain("run: burst: 5 announcement(s) published");
+      const all = scripts(log);
+      const announces = all.filter((x) => /'announce'/.test(x));
+      // 6 regular, 5 burst, each marked; burst genes numbered apart, so none is published twice.
+      expect(announces.filter((x) => arg(x, "round") === "regular").map((x) => arg(x, "gene"))).toEqual(
+        [1, 2, 3, 4, 5, 6].map((k) => `lt-t1-${k}`),
+      );
+      expect(announces.filter((x) => arg(x, "round") === "burst").map((x) => arg(x, "gene"))).toEqual(
+        [1, 2, 3, 4, 5].map((k) => `lt-t1-burst-${k}`),
+      );
+      // Only the regular ones are looked up.
+      expect(all.filter((x) => /'search'/.test(x))).toHaveLength(6);
+      // 20 % of 10 nodes: 2, stopped and then started again, the same ones, with the run's CLI.
+      const stops = all.filter((x) => /'stop-nodes'/.test(x));
+      const starts = all.filter((x) => /'start-nodes'/.test(x));
+      expect(stops).toHaveLength(1);
+      expect(starts).toHaveLength(1);
+      expect(arg(stops[0], "cli")).toBe("/usr/local/bin/rotifer");
+      const churned = arg(stops[0], "nodes")!.split(",");
+      expect(churned).toHaveLength(2);
+      expect(arg(starts[0], "nodes")).toBe(arg(stops[0], "nodes"));
+      expect(readFileSync(join(dir, "churn.plan"), "utf-8")).toBe(`t1-w1\t198.51.100.2\t${churned.join(",")}\n`);
+      // Between the stop and the start no announcement or search is on a stopped node.
+      const iStop = all.indexOf(stops[0]);
+      const iStart = all.indexOf(starts[0]);
+      expect(iStop).toBeLessThan(iStart);
+      for (const x of all.slice(iStop, iStart)) {
+        if (/'announce'|'search'/.test(x)) expect(churned, x).not.toContain(arg(x, "node"));
+      }
+    }, 60_000);
+
+    it("refuses a burst or churn asked for by halves, before publishing", () => {
+      const { dir, log, env } = cloudRun("run-burst-half", "CLI=/usr/local/bin/rotifer\n");
+      const r = sh("loadtest.sh", runArgs(dir, ["--burst-announcements", "5"]), env);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("pass all of --burst-announcements --burst-seconds --burst-after-seconds or none of them");
+      const c = sh("loadtest.sh", runArgs(dir, ["--churn-percent", "20", "--churn-after-seconds", "1"]), env);
+      expect(c.code).toBe(1);
+      expect(c.err).toContain("pass all of --churn-percent --churn-down-seconds --churn-after-seconds or none of them");
+      expect(existsSync(join(log, "ssh.args")) ? scripts(log).filter((x) => /'announce'/.test(x)) : []).toHaveLength(0);
+    });
+
+    it("refuses a run whose churn would end inside the fetch margin, though the regular announcements fit", () => {
+      // 20 minutes to the deadline, 15 of them the fetch margin: 5 left. The
+      // regular announcements take 5 s; churn after 400 s for 10 s does not fit.
+      const deadline = Date.now() + 20 * 60_000;
+      const { dir, log, env } = cloudRun("run-churn-late", `CLI=/usr/local/bin/rotifer\nDEADLINE_MS=${deadline}\n`);
+      const r = sh("loadtest.sh", runArgs(dir, ["--churn-percent", "20", "--churn-down-seconds", "10", "--churn-after-seconds", "400"]), env);
+      expect(r.code).toBe(1);
+      expect(r.err).toContain("Nothing was published");
+      expect(existsSync(join(log, "ssh.args")) ? scripts(log).filter((x) => /'announce'|'stop-nodes'/.test(x)) : []).toHaveLength(0);
+    });
+  });
+
   it("pick_search_node: any node but the publisher on its machine, any node elsewhere, none when it is alone", () => {
     const run = (body: string) =>
       spawnSync("bash", ["-c", `eval "$(sed -n '/^pick_search_node() {/,/^}/p' "$0")"; ${body}`, join(DIR, "loadtest.sh")], {
@@ -2714,5 +2783,191 @@ describe("node-host.sh announce and search run once per gene, though ssh tries t
     expect(readFileSync(join(out, "search.jsonl"), "utf-8").trim().split("\n")).toHaveLength(1);
     const other = nh(["search", "--root", root, "--machine", "m", "--node", "2", "--gene-id", `v2:${"c".repeat(64)}`, "--out", out]);
     expect(other.code).not.toBe(0);
+  });
+});
+
+describe("node-host.sh collect writes only new arrivals; stop-nodes and start-nodes (T-252 step 2)", () => {
+  const servers: Server[] = [];
+  afterAll(() => Promise.all(servers.map((s) => new Promise<void>((r) => s.close(() => r())))));
+  const run = (args: string[], env: Record<string, string> = {}) =>
+    new Promise<{ code: number; out: string; err: string }>((resolve) => {
+      const child = spawn("bash", [join(DIR, "node-host.sh"), ...args], { env: { ...process.env, ...env } });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => (out += d));
+      child.stderr.on("data", (d) => (err += d));
+      child.on("close", (code) => resolve({ code: code ?? -1, out, err }));
+    });
+  /** A control API whose /received answers what received() holds now, and /status with its peer ID. */
+  async function daemon(peerId: string, received: () => unknown[]) {
+    const server = createServer((req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      if (req.url === "/received") res.end(JSON.stringify({ announcements: received() }));
+      else res.end(JSON.stringify({ peerId, connections: { inbound: 1, outbound: 1 } }));
+    });
+    await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+    servers.push(server);
+    return (server.address() as AddressInfo).port;
+  }
+  const G = (n: number) => `v2:${String(n).repeat(64)}`;
+  const nodesTsv = (rows: [number, string, string][]) =>
+    "machine\tnode\thome\tport\tpeerId\taddr\n" +
+    rows.map(([i, home, peer]) => `m\t${i}\t${home}\t${19100 + i}\t${peer}\t/ip4/127.0.0.1/tcp/${19100 + i}/p2p/${peer}\n`).join("");
+
+  it("collect writes each gene and publisher once per node, the earliest arrival, with how many /received held", async () => {
+    const root = join(ROOT, "nh-new-arrivals");
+    const out = join(root, "out");
+    const home = join(root, "node-1");
+    mkdirSync(join(home, ".rotifer"), { recursive: true });
+    let buffer: unknown[] = [{ geneId: G(1), publisher: "P2", receivedAtMs: 100 }];
+    const port = await daemon("P1", () => buffer);
+    writeFileSync(join(home, ".rotifer", "daemon.json"), JSON.stringify({ port, token: "t", pid: 1 }));
+    writeFileSync(join(root, "nodes.tsv"), nodesTsv([[1, home, "P1"]]));
+    const collect = () => run(["collect", "--root", root, "--machine", "m", "--out", out]);
+    expect((await collect()).code).toBe(0);
+    // G1 again, G2 twice (the earlier one counts), and G3 from another publisher.
+    buffer = [
+      { geneId: G(1), publisher: "P2", receivedAtMs: 100 },
+      { geneId: G(2), publisher: "P2", receivedAtMs: 250 },
+      { geneId: G(2), publisher: "P2", receivedAtMs: 200 },
+      { geneId: G(3), publisher: "P3", receivedAtMs: 300 },
+    ];
+    expect((await collect()).code).toBe(0);
+    expect((await collect()).code).toBe(0);
+    const samples = readFileSync(join(out, "received.jsonl"), "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(samples.map((s) => [s.bufferCount, s.announcements])).toEqual([
+      [1, [{ geneId: G(1), publisher: "P2", receivedAtMs: 100 }]],
+      [4, [
+        { geneId: G(2), publisher: "P2", receivedAtMs: 200 },
+        { geneId: G(3), publisher: "P3", receivedAtMs: 300 },
+      ]],
+      [4, []],
+    ]);
+    expect(samples.every((s) => s.ok === true && s.machine === "m" && s.node === 1 && s.peerId === "P1")).toBe(true);
+  });
+
+  it("a burst into a full buffer loses nothing and is not flagged; an overflow between two samples is (T-252 step 2)", async () => {
+    // The node's buffer: 1024 entries, oldest dropped first (node.rs push_bounded).
+    const root = join(ROOT, "nh-evict");
+    const out = join(root, "out");
+    const home = join(root, "node-1");
+    mkdirSync(join(home, ".rotifer"), { recursive: true });
+    let buffer: { geneId: string; publisher: string; receivedAtMs: number }[] = [];
+    let at = 0;
+    const arrive = (n: number, prefix: string) => {
+      for (let i = 0; i < n; i++) {
+        at++;
+        buffer.push({ geneId: `v2:${prefix}${String(at).padStart(63, "0")}`, publisher: "P2", receivedAtMs: at });
+      }
+      buffer = buffer.slice(-1024);
+    };
+    const port = await daemon("P1", () => buffer);
+    writeFileSync(join(home, ".rotifer", "daemon.json"), JSON.stringify({ port, token: "t", pid: 1 }));
+    writeFileSync(join(root, "nodes.tsv"), nodesTsv([[1, home, "P1"]]));
+    const collect = async () => expect((await run(["collect", "--root", root, "--machine", "m", "--out", out])).code).toBe(0);
+    // Ten hours of regular load: the buffer is full before the burst.
+    arrive(1024, "a");
+    await collect();
+    // The burst: 100 in 10 minutes, collected every minute, 10 between samples.
+    for (let k = 0; k < 10; k++) {
+      arrive(10, "b");
+      await collect();
+    }
+    // Then 1 100 arrive between two samples: more than the buffer holds.
+    arrive(1_100, "c");
+    await collect();
+    const samples = readFileSync(join(out, "received.jsonl"), "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+    const burst = samples.flatMap((s) => s.announcements).filter((a: { geneId: string }) => a.geneId.startsWith("v2:b"));
+    expect(burst, "every burst arrival collected, once").toHaveLength(100);
+    expect(new Set(burst.map((a: { geneId: string }) => a.geneId)).size).toBe(100);
+    // Each burst sample still holds 1 014 entries shown before: nothing was dropped unseen.
+    expect(samples.map((s) => [s.bufferCount, s.seenBefore, s.announcements.length])).toEqual([
+      [1024, 0, 1024],
+      ...Array.from({ length: 10 }, () => [1024, 1014, 10]),
+      [1024, 0, 1024],
+    ]);
+    // analyze flags the first sample (full, nothing shown before: it cannot
+    // tell) and the overflow, not the burst.
+    const { analyze } = await import("../../deploy/loadtest/analyze.mts");
+    const rep = analyze({ received: samples, status: [], host: [], published: [], search: [], clocks: [] });
+    expect(rep.broadcast.bufferFullSamples).toBe(2);
+  });
+
+  it("stop-nodes and start-nodes stop and start the named nodes as start did, and record when", async () => {
+    const root = join(ROOT, "nh-churn");
+    const out = join(root, "out");
+    const cli = join(root, "rotifer");
+    mkdirSync(root, { recursive: true });
+    // A fake CLI: `network start` writes daemon.json pointing at the node's
+    // control API (its port in HOME/api-port), `network stop` removes it;
+    // every call is logged with its HOME.
+    writeFileSync(
+      cli,
+      [
+        "#!/bin/bash",
+        'echo "$HOME $*" >>"$CLI_LOG"',
+        'case "$1 $2" in',
+        '  "network start") printf \'{"port": %s, "token": "t", "pid": 1}\' "$(cat "$HOME/api-port")" >"$HOME/.rotifer/daemon.json" ;;',
+        '  "network stop") rm -f "$HOME/.rotifer/daemon.json" ;;',
+        "esac",
+        "",
+      ].join("\n"),
+    );
+    chmodSync(cli, 0o755);
+    const rows: [number, string, string][] = [];
+    for (let i = 1; i <= 3; i++) {
+      const home = join(root, `node-${i}`);
+      mkdirSync(join(home, ".rotifer"), { recursive: true });
+      writeFileSync(join(home, "api-port"), String(await daemon(`P${i}`, () => [])));
+      rows.push([i, home, `P${i}`]);
+    }
+    writeFileSync(join(root, "nodes.tsv"), nodesTsv(rows));
+    writeFileSync(join(root, "host"), "127.0.0.1\n");
+    writeFileSync(join(root, "bootstrap.list"), "/ip4/127.0.0.1/tcp/19000/p2p/B1\n");
+    const env = { CLI_LOG: join(root, "cli.log") };
+    const stop = await run(["stop-nodes", "--cli", cli, "--root", root, "--machine", "m", "--nodes", "1,3", "--out", out], env);
+    expect(stop.code, stop.err).toBe(0);
+    const start = await run(["start-nodes", "--cli", cli, "--root", root, "--machine", "m", "--nodes", "1,3", "--out", out], env);
+    expect(start.code, start.err).toBe(0);
+    expect(readFileSync(env.CLI_LOG, "utf-8").trim().split("\n")).toEqual([
+      `${join(root, "node-1")} network stop`,
+      `${join(root, "node-3")} network stop`,
+      `${join(root, "node-1")} network start --host 127.0.0.1 --port 19101 --no-mdns --bootstrap /ip4/127.0.0.1/tcp/19000/p2p/B1`,
+      `${join(root, "node-3")} network start --host 127.0.0.1 --port 19103 --no-mdns --bootstrap /ip4/127.0.0.1/tcp/19000/p2p/B1`,
+    ]);
+    const churn = readFileSync(join(out, "churn.jsonl"), "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(churn.map((c) => [c.event, c.node, c.peerId])).toEqual([
+      ["stop", 1, "P1"], ["stop", 3, "P3"], ["start", 1, "P1"], ["start", 3, "P3"],
+    ]);
+    for (const c of churn) {
+      expect(c.machine).toBe("m");
+      if (c.event === "stop") expect(c.doneAtMs).toBeGreaterThanOrEqual(c.atMs);
+      else expect(c.readyAtMs).toBeGreaterThanOrEqual(c.atMs);
+    }
+  });
+
+  it("start-nodes records a node that does not come back, and fails naming it", async () => {
+    const root = join(ROOT, "nh-churn-dead");
+    const out = join(root, "out");
+    const cli = join(root, "rotifer");
+    const home = join(root, "node-1");
+    mkdirSync(join(home, ".rotifer"), { recursive: true });
+    writeFileSync(cli, "#!/bin/bash\n[ \"$1 $2\" = 'network start' ] && exit 1\nexit 0\n");
+    chmodSync(cli, 0o755);
+    writeFileSync(join(root, "nodes.tsv"), nodesTsv([[1, home, "P1"]]));
+    writeFileSync(join(root, "host"), "127.0.0.1\n");
+    writeFileSync(join(root, "bootstrap.list"), "\n");
+    const r = await run(["start-nodes", "--cli", cli, "--root", root, "--machine", "m", "--nodes", "1", "--out", out]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("node(s) 1 on m did not come back");
+    expect(JSON.parse(readFileSync(join(out, "churn.jsonl"), "utf-8"))).toMatchObject({ event: "start", node: 1, readyAtMs: null });
+  });
+
+  it("stop-nodes refuses a node that was never started, before stopping any", async () => {
+    const root = join(ROOT, "nh-churn");
+    const r = await run(["stop-nodes", "--cli", join(root, "rotifer"), "--root", root, "--machine", "m", "--nodes", "1,7", "--out", join(root, "out2")]);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("no node 7");
+    expect(existsSync(join(root, "out2", "churn.jsonl"))).toBe(false);
   });
 });

@@ -301,12 +301,62 @@ published, and nothing was fetched. Now:
 
 Each node keeps the last 1024 accepted announcements in `/received`
 (`MAX_RECEIVED_MESSAGES`, `crates/rotifer-core/src/p2p/node.rs`); older ones
-are dropped. So `run` samples every node every `--collect-seconds` and keeps
-every sample; `analyze.mts` takes, for each (receiving node, gene ID,
-publisher), the earliest `receivedAtMs` seen in any sample. Keep
-`announcements per collect interval` far below 1024; the report counts
-samples whose list was full (`bufferFullSamples`), where an arrival could
-have been lost.
+are dropped. So `run` samples every node every `--collect-seconds`;
+`analyze.mts` takes, for each (receiving node, gene ID, publisher), the
+earliest `receivedAtMs` seen in any sample. Keep `announcements per collect
+interval` far below 1024; the report counts samples whose list was full
+(`bufferFullSamples`, from each sample's `bufferCount`), where an arrival
+could have been lost.
+
+A sample writes only the announcements its node had not shown before (the
+earliest `receivedAtMs` of each gene ID and publisher), plus `bufferCount`,
+how many `/received` held; what was shown is kept in the machine's
+`lt-out/.seen/`. Until step 2 every sample wrote the whole list: b3-1f's
+1-hour run wrote about 190 MB a worker, which 24 hours of 305 nodes would
+have made several GB a worker. `analyze.mts` reads both forms, line by
+line, keeping only the fields it uses.
+
+**24-hour scale** (T-252 step 2: 305 nodes, 2 400 announcements and a
+burst of 100). `synth-results.mts` writes made-up results of that shape
+(only the shape is made up: nothing in them measures the network);
+`analyze.mts` over them, on a MacBook (Apple M-series, Node 22), measured
+2026-12-12:
+
+```
+node deploy/loadtest/synth-results.mts --out /tmp/syn --collect-seconds 60
+/usr/bin/time -l node deploy/loadtest/analyze.mts --results /tmp/syn/results --out /tmp/syn/report
+```
+
+| `--collect-seconds` | Results on disk | analyze: time | analyze: peak memory |
+|---|---|---|---|
+| 60 | 421 MB | 7 s | 0.95 GB |
+| 10 (about b3-1f's pace) | 1.7 GB | 72 s | 2.5 GB |
+
+At this scale `Math.max(...delays)` overflowed the stack (about 760 000
+delays); analyze now takes maxima with a loop.
+
+On disk, one node over 24 hours (status lines at b3-1f's real 780 bytes;
+received lines as `synth-results.mts` writes them; `.seen/` about 0.3 MB):
+
+| `--collect-seconds` | received | status | one node | one machine (10 nodes) | 300 nodes |
+|---|---|---|---|---|---|
+| 60 | 0.6 MB | 1.1 MB | about 2 MB | about 20 MB | about 0.6 GB |
+| 10 | 1.7 MB | 6.7 MB | about 9 MB | about 90 MB | about 2.7 GB |
+
+The whole-list form would have written each full buffer (1024 entries,
+about 175 KB) every sample: about 250 MB a node at 60 s, 1.5 GB at 10 s.
+
+A full buffer may drop arrivals between two samples. The node drops its
+oldest entries first (`push_bounded`), so each sample also records
+`seenBefore`, how many of its entries an earlier sample showed: while one
+is still there, nothing newer was dropped unseen. `bufferFullSamples`
+counts only full samples with `seenBefore` 0 (for collections before step
+2, every full sample). A burst of 100 in 10 minutes sampled every minute
+leaves 1 014 of 1 024 entries seen before, and loses nothing (tested).
+
+Collect every 60 s for the 24-hour run: 1 440 samples a node is plenty
+for the memory slope, and 100 announcements an hour leave about 2 in each
+interval, far from 1024.
 
 `receivedAtMs` is the receiving node's clock and `publishedAtMs` the
 publishing machine's. `run` reads every machine's clock against the
@@ -333,6 +383,50 @@ An announcement counts as expected at a node only if that node answered a
 sample before and after it was published; a node that was down then is not
 counted as missing it.
 
+## Burst and churn (T-252 step 2)
+
+Plan §4 asks for a burst (100 announcements in 10 minutes) on top of the
+regular load, and for 20 % of the nodes to be stopped and started again,
+with the broadcast criterion back within 10 minutes (a draft value). Both
+are flags of `run`, so they happen in the same run as the regular load:
+
+```
+deploy/loadtest/loadtest.sh run --run-dir /tmp/lt --announcements 2400 --interval-seconds 36 \
+  --collect-seconds 60 --settle-seconds 300 \
+  --burst-announcements 100 --burst-seconds 600 --burst-after-seconds 21600 \
+  --churn-percent 20 --churn-down-seconds 300 --churn-after-seconds 43200
+```
+
+- **Burst.** `--burst-after-seconds` after `run` starts, N more
+  announcements go out evenly over `--burst-seconds`, beside the regular
+  ones, named `lt-<run-id>-burst-<k>` (the regular ones are
+  `lt-<run-id>-<k>`) and recorded with `"round": "burst"`. They are not
+  looked up: the regular ones measure search, and each lookup costs two more
+  ssh calls, which would slow the burst. The report gives the burst its own
+  row, with how long it actually took from first to last publication.
+- **Churn.** `--churn-after-seconds` after `run` starts, `--churn-percent`
+  of the workers' nodes (rounded, at least one) are picked at random
+  (`churn.plan` in the run directory), stopped with `node-host.sh
+  stop-nodes`, and `--churn-down-seconds` later started again with
+  `start-nodes`: same HOME, port, node key (so the same peer ID) and
+  bootstrap addresses as `start` gave them. Each machine records in
+  `churn.jsonl` when each node stopped and when its `/status` answered
+  again. While nodes are down, no announcement is published from them and
+  no search runs on them.
+- **What the report does with it.** An announcement published while a node
+  was down, or up to 5 s (the P90 budget) before it stopped, is not
+  expected at that node: those pairs are counted as offline
+  (`broadcast.offlinePairs`), not missing. Recovery starts at R, when the
+  last stopped node answered again; over the announcements published in the
+  20 minutes after R, the first one from which all the later ones, taken
+  together, meet the broadcast criterion (P90 < 5 s, none missing) marks
+  recovery, and the churn row gives its time after R against 10 minutes.
+  Recovery cannot be measured finer than the gap to the first announcement
+  after R, which the row also gives (about 36 s at 100 an hour). A node that
+  never answered again fails the row. Samples that failed while a node was
+  down on purpose are counted apart (`churn.plannedDownSamples`), not as
+  failures.
+
 ## What the report computes
 
 | Number | From | Budget (RFC §9.1) |
@@ -344,7 +438,9 @@ counted as missing it.
 | CPU, median and max over nodes | CPU time over each node's whole run, from `/proc/<pid>/stat` on Linux (clock ticks); `ps` elsewhere counts whole seconds only | < 2 % |
 | Bandwidth per node | machine byte counters (`/proc/net/dev`) ÷ nodes on it | < 10 KB/s |
 | Connections max | `status --json` inbound + outbound | ≤ 100 |
-| Nodes down, failed samples | samples a node did not answer | — |
+| Burst: P90, max, missing | the same as broadcast, over the `"round": "burst"` announcements only, and how long the burst took | P90 < 5 s, none missing |
+| Churn: recovery after restart | see "Burst and churn" above | ≤ 10 min (plan §4 ④, draft) |
+| Nodes down, failed samples | samples a node did not answer (not counting those while it was stopped on purpose) | — |
 
 On one machine ≤ 10 nodes: each node then sees at most 10 peers on one IP,
 the gossipsub P6 threshold (`crates/rotifer-core/src/p2p/outbound.rs`).

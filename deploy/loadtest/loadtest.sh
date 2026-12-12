@@ -80,11 +80,17 @@ Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
       Burst (all three flags or none): T seconds after run starts, publish N
       more announcements evenly over M seconds, beside the regular ones,
       named lt-<run-id>-burst-<k> and marked "round": "burst" (no search:
-      the regular ones measure search, and the burst keeps its pace).
+      the regular ones measure search, and the burst keeps its pace). Each
+      is published in the background, up to LOADTEST_BURST_JOBS (8) at
+      once, so a slow ssh call or a regular announcement does not hold it
+      back; the burst's set start and length go to plan.jsonl, and the
+      report gives its actual length beside them.
       Churn (all three flags or none): U seconds after run starts, stop P %
       of the workers' nodes (rounded, at least 1), picked at random, and
       start them again D seconds later, each with its own node key. Each
-      machine records when each node stopped and was back in churn.jsonl.
+      node is sampled just before it stops (its received buffer is lost
+      with it), not while a collection round runs. Each machine records
+      when each node was sampled, stopped and was back in churn.jsonl.
       No announcement or search comes from a node while it is down. The run
       ends X seconds after the last announcement of both kinds and the
       churned nodes are back. analyze.mts reports both on their own rows.
@@ -1089,8 +1095,24 @@ churn_all() {
 	return "$rc"
 }
 
-# stop_bg: the collection round and a churn step still running.
+# burst_reap: drop the burst publications that have ended from BURST_PIDS.
+burst_reap() {
+	local pid live=()
+	for pid in ${BURST_PIDS[@]+"${BURST_PIDS[@]}"}; do
+		if kill -0 "$pid" 2>/dev/null; then live+=("$pid"); else wait "$pid" 2>/dev/null || true; fi
+	done
+	BURST_PIDS=(${live[@]+"${live[@]}"})
+}
+
+# stop_bg: the collection round, a churn step and burst publications still
+# running.
 stop_bg() {
+	local pid
+	for pid in ${BURST_PIDS[@]+"${BURST_PIDS[@]}"}; do
+		if [[ "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$$" ]]; then kill_tree "$pid"; fi
+		wait "$pid" 2>/dev/null || true
+	done
+	BURST_PIDS=()
 	stop_round
 	if [[ -n "${churn_pid:-}" ]]; then
 		if [[ "$(ps -o ppid= -p "$churn_pid" 2>/dev/null | tr -d ' ')" == "$$" ]]; then kill_tree "$churn_pid"; fi
@@ -1158,6 +1180,8 @@ cmd_run() {
 		((planned_end <= stop_ms)) ||
 			die "$FLAG_announcements announcements $FLAG_interval_seconds s apart (with the burst and churn asked for) and $FLAG_settle_seconds s to settle would end after the machines' deadline less $margin_text for fetch ($((stop_ms > $(now_ms) ? (stop_ms - $(now_ms)) / 1000 : 0)) s from now). Nothing was published: publish fewer, or up a new run with a longer --ttl-minutes"
 	fi
+	local burst_jobs="${LOADTEST_BURST_JOBS:-8}"
+	[[ "$burst_jobs" =~ ^[1-9][0-9]*$ ]] || die "LOADTEST_BURST_JOBS must be a whole number of 1 or more, got '$burst_jobs'"
 	if ((churn)); then
 		churn_pick "$churn_pct" >"$RUN_DIR/churn.plan"
 		log "churn: will stop $(awk -F'\t' '{ n += split($3, a, ",") } END { print n }' "$RUN_DIR/churn.plan") of $((${#workers[@]} * nodes)) nodes ($churn_pct %) after $FLAG_churn_after_seconds s, for $FLAG_churn_down_seconds s: see $RUN_DIR/churn.plan"
@@ -1165,6 +1189,7 @@ cmd_run() {
 	RUN_MAX_DEAD_ROUNDS="${LOADTEST_RUN_MAX_DEAD_ROUNDS:-3}"
 	local dead_rounds=0 round_out="$RUN_DIR/.round.out"
 	round_pid="" churn_pid=""
+	BURST_PIDS=()
 	# churn_state: 0 not yet (or no churn), 1 stopping, 2 down, 3 starting, 4 done.
 	local churn_state=0 churn_up_at=0
 	((churn)) || churn_state=4
@@ -1174,6 +1199,13 @@ cmd_run() {
 	# killed with its ssh calls, and so is a churn step.
 	trap 'stop_bg' EXIT
 	t0="$(now_ms)"
+	# What was asked, on this clock, for the report to set the burst's
+	# actual pace against.
+	rm -f "$RUN_DIR/plan.jsonl"
+	if ((burst)); then
+		printf '{"burst":{"announcements":%s,"seconds":%s,"startAtMs":%s}}\n' \
+			"$burst_n" "$FLAG_burst_seconds" "$((t0 + burst_after_ms))" >"$RUN_DIR/plan.jsonl"
+	fi
 	next_pub="$t0"
 	next_col="$t0"
 	end_ms=0
@@ -1189,8 +1221,11 @@ cmd_run() {
 			round_pid=""
 			die "stopped publishing at the machines' deadline less $margin_text for fetch, after $k of $FLAG_announcements announcements (publishing fell behind). fetch now, then run down"
 		fi
-		# Churn: stop, wait, start again; each step in the background.
-		if ((churn_state == 0 && now >= t0 + churn_after_ms)); then
+		# Churn: stop, wait, start again; each step in the background. The
+		# stop samples each node first, so it waits for a collection round
+		# to end, and no round starts while it runs: both would write the
+		# node's received.jsonl.
+		if ((churn_state == 0 && now >= t0 + churn_after_ms)) && [[ -z "$round_pid" ]]; then
 			while IFS=$'\t' read -r name ip list; do
 				for i in ${list//,/ }; do DOWN+="$name#$i "; done
 			done <"$RUN_DIR/churn.plan"
@@ -1219,19 +1254,24 @@ cmd_run() {
 			publish_one regular "lt-$RUN_ID-$k" yes
 			next_pub=$((next_pub + FLAG_interval_seconds * 1000))
 		fi
-		if ((bk < burst_n)); then
+		# The burst: every one that is due, each in the background, up to
+		# burst_jobs at once. One at a time, in turn with the regular ones,
+		# it kept a quarter of its pace (rehearsal 12-12: 10 set over 10 s
+		# took 40 s); behind (a regular one held the loop), it catches up.
+		burst_reap
+		while ((bk < burst_n && ${#BURST_PIDS[@]} < burst_jobs)); do
 			next_burst=$((t0 + burst_after_ms + bk * burst_ms / burst_n))
-			if (($(now_ms) >= next_burst)); then
-				bk=$((bk + 1))
-				publish_one burst "lt-$RUN_ID-burst-$bk" no
-				if ((bk == 1)); then log "burst: started"; elif ((bk == burst_n)); then log "burst: $bk published"; fi
-			fi
-		fi
-		if ((end_ms == 0 && k == FLAG_announcements && bk == burst_n && churn_state == 4)); then
+			(($(now_ms) >= next_burst)) || break
+			bk=$((bk + 1))
+			publish_one burst "lt-$RUN_ID-burst-$bk" no &
+			BURST_PIDS+=("$!")
+			if ((bk == 1)); then log "burst: started"; elif ((bk == burst_n)); then log "burst: $bk sent"; fi
+		done
+		if ((end_ms == 0 && k == FLAG_announcements && bk == burst_n && ${#BURST_PIDS[@]} == 0 && churn_state == 4)); then
 			end_ms=$(($(now_ms) + FLAG_settle_seconds * 1000))
 		fi
 		if ((now >= next_col)); then
-			if [[ -z "$round_pid" ]]; then
+			if [[ -z "$round_pid" && "$churn_state" != 1 ]]; then
 				collect_round >"$round_out" &
 				round_pid=$!
 			fi
@@ -1449,6 +1489,7 @@ fetch_all() {
 		fi
 	done < <(machines)
 	if [[ -f "$RUN_DIR/clocks.jsonl" ]]; then cp "$RUN_DIR/clocks.jsonl" "$RUN_DIR/results/clocks.jsonl"; fi
+	if [[ -f "$RUN_DIR/plan.jsonl" ]]; then cp "$RUN_DIR/plan.jsonl" "$RUN_DIR/results/plan.jsonl"; fi
 	cp "$RUN_DIR/machines.tsv" "$RUN_DIR/results/machines.tsv"
 	log "fetch: $got of $n machine(s) fetched in $(secs_since "$t0") s${missing:+; not fetched:$missing}"
 	printf 'fetch: results in %s/results\n' "$RUN_DIR"

@@ -402,21 +402,41 @@ deploy/loadtest/loadtest.sh run --run-dir /tmp/lt --announcements 2400 --interva
   ones, named `lt-<run-id>-burst-<k>` (the regular ones are
   `lt-<run-id>-<k>`) and recorded with `"round": "burst"`. They are not
   looked up: the regular ones measure search, and each lookup costs two more
-  ssh calls, which would slow the burst. The report gives the burst its own
-  row, with how long it actually took from first to last publication.
+  ssh calls, which would slow the burst. Each goes out in the background,
+  up to `LOADTEST_BURST_JOBS` (8) at once, so neither a slow ssh call nor a
+  regular announcement (three ssh calls with its search) holds it back:
+  one at a time, the local rehearsal of 12-12 sent 10 set over 10 s in
+  40 s. On b3-1f's cloud machines one announce took about 1.5 s through the
+  proxy (announce to the search's start: 3.1 s median, two calls), against
+  6 s a burst announcement at 100 in 10 minutes. `run` writes the burst's
+  set start and length to `plan.jsonl`; the report's burst row gives how
+  long the burst actually took beside them, and says **fell behind** when
+  it started more than one set gap late, took more than one set gap longer
+  than set, or published fewer than set.
 - **Churn.** `--churn-after-seconds` after `run` starts, `--churn-percent`
   of the workers' nodes (rounded, at least one) are picked at random
   (`churn.plan` in the run directory), stopped with `node-host.sh
   stop-nodes`, and `--churn-down-seconds` later started again with
   `start-nodes`: same HOME, port, node key (so the same peer ID) and
-  bootstrap addresses as `start` gave them. Each machine records in
-  `churn.jsonl` when each node stopped and when its `/status` answered
+  bootstrap addresses as `start` gave them. A node's `/received` buffer is
+  in memory and goes with it, so `stop-nodes` samples each node just
+  before it stops it, as `collect` does; `run` starts the stop only when no
+  collection round is running, and none while it runs. Without that
+  sample, the 12-12 rehearsal counted 9 pairs missing that had arrived
+  after the last collection, up to 20 s before the stop. Each machine
+  records in `churn.jsonl` when each node was sampled (`sampledAtMs`, null
+  when the sample failed), stopped, and when its `/status` answered
   again. While nodes are down, no announcement is published from them and
   no search runs on them.
 - **What the report does with it.** An announcement published while a node
   was down, or up to 5 s (the P90 budget) before it stopped, is not
   expected at that node: those pairs are counted as offline
-  (`broadcast.offlinePairs`), not missing. Recovery starts at R, when the
+  (`broadcast.offlinePairs`), not missing. So is one published from 5 s
+  before the node's last answered sample before its stop on that no sample
+  shows at the node: it would have arrived after that sample and gone with
+  the buffer (`churn.unobservedPairs`, and the longest such gap,
+  `churn.unobservedMaxSeconds`; both near 0 when `stop-nodes` sampled the
+  node, which `churn.stopsSampled` counts). Recovery starts at R, when the
   last stopped node answered again; over the announcements published in the
   20 minutes after R, the first one from which all the later ones, taken
   together, meet the broadcast criterion (P90 < 5 s, none missing) marks
@@ -438,7 +458,7 @@ deploy/loadtest/loadtest.sh run --run-dir /tmp/lt --announcements 2400 --interva
 | CPU, median and max over nodes | CPU time over each node's whole run, from `/proc/<pid>/stat` on Linux (clock ticks); `ps` elsewhere counts whole seconds only | < 2 % |
 | Bandwidth per node | machine byte counters (`/proc/net/dev`) ÷ nodes on it | < 10 KB/s |
 | Connections max | `status --json` inbound + outbound | ≤ 100 |
-| Burst: P90, max, missing | the same as broadcast, over the `"round": "burst"` announcements only, and how long the burst took | P90 < 5 s, none missing |
+| Burst: P90, max, missing | the same as broadcast, over the `"round": "burst"` announcements only, and how long the burst took against how long it was set to take (`plan.jsonl`; **fell behind** when it did not keep that pace) | P90 < 5 s, none missing |
 | Churn: recovery after restart | see "Burst and churn" above | ≤ 10 min (plan §4 ④, draft) |
 | Nodes down, failed samples | samples a node did not answer (not counting those while it was stopped on purpose) | — |
 

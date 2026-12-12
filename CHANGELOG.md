@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.43.0](https://github.com/rotifer-protocol/rotifer-playground/compare/v0.42.0...v0.43.0) (2026-12-12)
+
+
+### Features
+
+* **loadtest:** burst round, churn with recovery time, and 24-hour scale (T-252) ([#670](https://github.com/rotifer-protocol/rotifer-playground/issues/670)) ([fb51157](https://github.com/rotifer-protocol/rotifer-playground/commit/fb511570dff7c0512d264a9f41f0d38a48a4dcc0))
+
+
+### Bug Fixes
+
+* **deps:** bump serde_json to 1.0.157 for RUSTSEC-2026-0649 and -0650 (T-252) ([#666](https://github.com/rotifer-protocol/rotifer-playground/issues/666)) ([7c60dce](https://github.com/rotifer-protocol/rotifer-playground/commit/7c60dce247e21d941d13fa61efa2b1dfd5852e18))
+* **loadtest:** check the Vultr firewall group after adding its rules, and list them when nodes do not connect (T-252) ([#663](https://github.com/rotifer-protocol/rotifer-playground/issues/663)) ([384ebad](https://github.com/rotifer-protocol/rotifer-playground/commit/384ebad35c018e27e8f1a0049541a7bec3ad9f27))
+* **loadtest:** collect all machines at once beside publishing, and stop run before the machines' deadline (T-252) ([#665](https://github.com/rotifer-protocol/rotifer-playground/issues/665)) ([9f48082](https://github.com/rotifer-protocol/rotifer-playground/commit/9f48082295759379b73f6291fd49ce0a7c57ce7f))
+* **loadtest:** fetch packs each machine's results, fetches the machines at once, stops before the deadline (T-252) ([#669](https://github.com/rotifer-protocol/rotifer-playground/issues/669)) ([5d04912](https://github.com/rotifer-protocol/rotifer-playground/commit/5d04912949f1701b993a12f76326537a5775b5f0))
+* **loadtest:** replace a machine whose SSH never answers during install (T-252) ([#667](https://github.com/rotifer-protocol/rotifer-playground/issues/667)) ([e044255](https://github.com/rotifer-protocol/rotifer-playground/commit/e0442550d7576d2c2669ec40b48da328a79fe0b3))
+* **loadtest:** sample a node before churn stops it; keep the burst's pace and report it (T-252) ([#671](https://github.com/rotifer-protocol/rotifer-playground/issues/671)) ([214e637](https://github.com/rotifer-protocol/rotifer-playground/commit/214e6373dde706013d87bf1c377ee96a9a4beaa9))
+* **loadtest:** try a dropped ssh, scp or Vultr API call again; gate on a whole run with 1 in 5 calls failing (T-252) ([#668](https://github.com/rotifer-protocol/rotifer-playground/issues/668)) ([d3cd645](https://github.com/rotifer-protocol/rotifer-playground/commit/d3cd645099fa426ccf9c80b8c33cdf38d67ebf96))
+
 ## [0.42.0](https://github.com/rotifer-protocol/rotifer-playground/compare/v0.41.1...v0.42.0) (2026-12-07)
 
 

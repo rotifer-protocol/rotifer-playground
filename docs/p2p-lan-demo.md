@@ -347,9 +347,10 @@ These daemons listen on loopback, where mDNS stays off. Start both with
   holds a reservation on a relay node, so peers that cannot dial this node
   directly reach it through the relay; `--relay-server --announce <public
   multiaddr>` makes a node with a public address serve as one, and
-  `--max-inbound` / `--max-pending` set its connection limits. No public relay
-  is run yet, so across the internet you need one of your own — see the
-  productionization roadmap.
+  `--max-inbound` / `--max-pending` set its connection limits. The official
+  public nodes also serve as relays; their addresses are published only on the
+  [CLI `network` docs page](https://rotifer.dev/docs/cli/network/) on
+  rotifer.dev, not in this repository. You can also run a relay of your own.
 - **`network status` reads only** (from the next release): it no longer writes `~/.rotifer/network.json`.
   With the global `--json` it prints the node's counters (relay, NAT, limits,
   denials) for scripts, without peer addresses, PeerIds or scores;

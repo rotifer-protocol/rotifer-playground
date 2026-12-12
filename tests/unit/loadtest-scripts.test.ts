@@ -390,6 +390,8 @@ describe("cloud runs past up (fake ssh)", () => {
         'if [ -n "${FAKE_SSH_DELAY:-}" ]; then sleep "$FAKE_SSH_DELAY"; fi',
         // FAKE_COLLECT_SECONDS: seconds a collect call takes (other calls are not slowed).
         'if [ -n "${FAKE_COLLECT_SECONDS:-}" ] && grep -qF "\'collect\'" "$FAKE_LOG/ssh.$n.stdin"; then sleep "$FAKE_COLLECT_SECONDS"; fi',
+        // FAKE_SLOW_RE: a call whose script matches this extended regular expression takes FAKE_SLOW_SECONDS.
+        'if [ -n "${FAKE_SLOW_RE:-}" ] && grep -qE "$FAKE_SLOW_RE" "$FAKE_LOG/ssh.$n.stdin"; then sleep "${FAKE_SLOW_SECONDS:-1}"; fi',
         // FAKE_COLLECT_OK_EVERY=K: a machine's collect works only on its K-th, 2K-th, ... call.
         'if [ -n "${FAKE_COLLECT_OK_EVERY:-}" ] && grep -qF "\'collect\'" "$FAKE_LOG/ssh.$n.stdin"; then',
         '  m=$(grep -oE "\'--machine\' \'[^\']+\'|--machine \'[^\']+\'" "$FAKE_LOG/ssh.$n.stdin" | head -1 | tr -cd "a-z0-9-")',
@@ -1701,6 +1703,62 @@ describe("cloud runs past up (fake ssh)", () => {
       for (const [a, b] of collects) expect(b <= s0 || a >= s1, `collect ${a}–${b} overlaps the stop ${s0}–${s1}`).toBe(true);
     }, 60_000);
 
+    // The two below are deterministic: what they guard happens every run,
+    // not by chance (acceptance of #671, N6 and N13: undoing either fix left
+    // every test green).
+    const churnArgs = (dir: string, collectSeconds: string) => [
+      "run", "--run-dir", dir, "--announcements", "1", "--interval-seconds", "1", "--collect-seconds", collectSeconds, "--settle-seconds", "0",
+      "--churn-percent", "20", "--churn-down-seconds", "1", "--churn-after-seconds", "1",
+    ];
+    const callsOf = (log: string) => {
+      const all = scripts(log);
+      return (re: RegExp) => all.map((x, i) => [x, i] as const).filter(([x]) => re.test(x)).map(([, i]) => span(log, i));
+    };
+
+    it("starts the churn stop only once the publications sent before churn was due have ended (#671 N6)", () => {
+      // The one regular announcement goes out at the start and its announce
+      // call takes 4 s; churn is due 1 s in. Stopping then would stop nodes
+      // under a publication still running (publishing is in the background).
+      const { dir, log, env } = cloudRun("run-churn-inflight", "CLI=/usr/local/bin/rotifer\n");
+      const r = sh("loadtest.sh", churnArgs(dir, "60"), {
+        ...env, HOME: join(dir, "home"), FAKE_NODES: "10", FAKE_TIMES: "1", FAKE_SLOW_RE: "'announce'", FAKE_SLOW_SECONDS: "4",
+      });
+      expect(r.code, r.err).toBe(0);
+      const of = callsOf(log);
+      const stops = of(/'stop-nodes'/);
+      // The announcement's three calls: announce, its gene ID looked up, the search.
+      const publication = of(/'announce'|'search'|select\(\.gene ==/);
+      expect(stops).toHaveLength(1);
+      expect(publication).toHaveLength(3);
+      const [s0] = stops[0];
+      for (const [a, b] of publication) expect(b, `publication call ${a}–${b} still ran when the stop began at ${s0}`).toBeLessThanOrEqual(s0);
+    }, 60_000);
+
+    it("starts no collection round while the churn stop is pending or running (#671 N13)", () => {
+      // Rounds are due every 1 s and quick. The announce and the stop each
+      // take 3 s, so the stop is pending (waiting for the announcement) from
+      // 1 s to about 3 s in, then runs about 3 s: a round started in that
+      // time would write the nodes' received.jsonl beside the stop's sample.
+      const { dir, log, env } = cloudRun("run-churn-norounds", "CLI=/usr/local/bin/rotifer\n");
+      const r = sh("loadtest.sh", churnArgs(dir, "1"), {
+        ...env, HOME: join(dir, "home"), FAKE_NODES: "10", FAKE_TIMES: "1", FAKE_SLOW_RE: "'announce'|'stop-nodes'", FAKE_SLOW_SECONDS: "3",
+      });
+      expect(r.code, r.err).toBe(0);
+      const of = callsOf(log);
+      const [announce] = of(/'announce'/);
+      const stops = of(/'stop-nodes'/);
+      expect(stops).toHaveLength(1);
+      // Churn is due 1 s after run starts, and run starts before the announce call.
+      const due = announce[0] + 1000;
+      const [s0, s1] = stops[0];
+      // Pending a while: the stop began after the announce call ended.
+      expect(s0).toBeGreaterThanOrEqual(announce[1]);
+      const inside = of(/'collect'/).filter(([a]) => a >= due && a <= s1);
+      expect(inside, `collect calls started between churn due (${due}) and the stop's end (${s1})`).toEqual([]);
+      // Rounds did run before and after.
+      expect(of(/'collect'/).length).toBeGreaterThanOrEqual(2);
+    }, 60_000);
+
     it("refuses a burst or churn asked for by halves, before publishing", () => {
       const { dir, log, env } = cloudRun("run-burst-half", "CLI=/usr/local/bin/rotifer\n");
       const r = sh("loadtest.sh", runArgs(dir, ["--burst-announcements", "5"]), env);
@@ -1722,6 +1780,36 @@ describe("cloud runs past up (fake ssh)", () => {
       expect(r.err).toContain("Nothing was published");
       expect(existsSync(join(log, "ssh.args")) ? scripts(log).filter((x) => /'announce'|'stop-nodes'/.test(x)) : []).toHaveLength(0);
     });
+  });
+
+  it("publish_one in a background subshell tries a new random search node each time (#671 N7)", () => {
+    // run publishes in the background. In a background subshell that has read
+    // $RANDOM itself (publish_one picks the search machine with it), bash 3.2
+    // gives "$RANDOM" written inside a command substitution the same value
+    // every time: all 50 tries picked one node, stopped or not. The node
+    // picker is stubbed to record what it is handed and always name a node
+    // that is down, so all 50 tries run; deterministic, not by chance.
+    const dir = mkdtempSync(join(ROOT, "random-"));
+    const got = join(dir, "picks");
+    const body = [
+      `eval "$(sed -n '/^publish_one() {/,/^}/p' "$0")"`,
+      `pick_live() { printf 'w1\\t198.51.100.2\\t1\\n'; }`,
+      "host_cmd() { :; }",
+      `on() { printf 'v2:%064d\\n' 0; }`,
+      "log() { :; }",
+      `pick_search_node() { printf '%s\\n' "$4" >>"$PICKS"; echo 2; }`,
+      `workers=($'w1\\tid-w1\\t198.51.100.2\\tworker'); nodes=10; DOWN=" w1#2 "; RUN_ID=t; REMOTE_OUT=out`,
+      "publish_one regular g yes & wait",
+    ].join("\n");
+    const r = spawnSync("bash", ["-c", body, join(DIR, "loadtest.sh")], {
+      encoding: "utf-8",
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir, PICKS: got },
+    });
+    expect(r.status, r.stderr).toBe(0);
+    const picks = readFileSync(got, "utf-8").trim().split("\n");
+    expect(picks).toHaveLength(50);
+    // 50 draws of $RANDOM (0..32767): all equal only if it did not move.
+    expect(new Set(picks).size).toBeGreaterThan(1);
   });
 
   it("pick_search_node: any node but the publisher on its machine, any node elsewhere, none when it is alone", () => {

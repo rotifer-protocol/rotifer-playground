@@ -2846,6 +2846,53 @@ describe("node-host.sh collect writes only new arrivals; stop-nodes and start-no
     expect(samples.every((s) => s.ok === true && s.machine === "m" && s.node === 1 && s.peerId === "P1")).toBe(true);
   });
 
+  it("a burst into a full buffer loses nothing and is not flagged; an overflow between two samples is (T-252 step 2)", async () => {
+    // The node's buffer: 1024 entries, oldest dropped first (node.rs push_bounded).
+    const root = join(ROOT, "nh-evict");
+    const out = join(root, "out");
+    const home = join(root, "node-1");
+    mkdirSync(join(home, ".rotifer"), { recursive: true });
+    let buffer: { geneId: string; publisher: string; receivedAtMs: number }[] = [];
+    let at = 0;
+    const arrive = (n: number, prefix: string) => {
+      for (let i = 0; i < n; i++) {
+        at++;
+        buffer.push({ geneId: `v2:${prefix}${String(at).padStart(63, "0")}`, publisher: "P2", receivedAtMs: at });
+      }
+      buffer = buffer.slice(-1024);
+    };
+    const port = await daemon("P1", () => buffer);
+    writeFileSync(join(home, ".rotifer", "daemon.json"), JSON.stringify({ port, token: "t", pid: 1 }));
+    writeFileSync(join(root, "nodes.tsv"), nodesTsv([[1, home, "P1"]]));
+    const collect = async () => expect((await run(["collect", "--root", root, "--machine", "m", "--out", out])).code).toBe(0);
+    // Ten hours of regular load: the buffer is full before the burst.
+    arrive(1024, "a");
+    await collect();
+    // The burst: 100 in 10 minutes, collected every minute, 10 between samples.
+    for (let k = 0; k < 10; k++) {
+      arrive(10, "b");
+      await collect();
+    }
+    // Then 1 100 arrive between two samples: more than the buffer holds.
+    arrive(1_100, "c");
+    await collect();
+    const samples = readFileSync(join(out, "received.jsonl"), "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+    const burst = samples.flatMap((s) => s.announcements).filter((a: { geneId: string }) => a.geneId.startsWith("v2:b"));
+    expect(burst, "every burst arrival collected, once").toHaveLength(100);
+    expect(new Set(burst.map((a: { geneId: string }) => a.geneId)).size).toBe(100);
+    // Each burst sample still holds 1 014 entries shown before: nothing was dropped unseen.
+    expect(samples.map((s) => [s.bufferCount, s.seenBefore, s.announcements.length])).toEqual([
+      [1024, 0, 1024],
+      ...Array.from({ length: 10 }, () => [1024, 1014, 10]),
+      [1024, 0, 1024],
+    ]);
+    // analyze flags the first sample (full, nothing shown before: it cannot
+    // tell) and the overflow, not the burst.
+    const { analyze } = await import("../../deploy/loadtest/analyze.mts");
+    const rep = analyze({ received: samples, status: [], host: [], published: [], search: [], clocks: [] });
+    expect(rep.broadcast.bufferFullSamples).toBe(2);
+  });
+
   it("stop-nodes and start-nodes stop and start the named nodes as start did, and record when", async () => {
     const root = join(ROOT, "nh-churn");
     const out = join(root, "out");

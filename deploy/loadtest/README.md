@@ -335,6 +335,25 @@ node deploy/loadtest/synth-results.mts --out /tmp/syn --collect-seconds 60
 At this scale `Math.max(...delays)` overflowed the stack (about 760 000
 delays); analyze now takes maxima with a loop.
 
+On disk, one node over 24 hours (status lines at b3-1f's real 780 bytes;
+received lines as `synth-results.mts` writes them; `.seen/` about 0.3 MB):
+
+| `--collect-seconds` | received | status | one node | one machine (10 nodes) | 300 nodes |
+|---|---|---|---|---|---|
+| 60 | 0.6 MB | 1.1 MB | about 2 MB | about 20 MB | about 0.6 GB |
+| 10 | 1.7 MB | 6.7 MB | about 9 MB | about 90 MB | about 2.7 GB |
+
+The whole-list form would have written each full buffer (1024 entries,
+about 175 KB) every sample: about 250 MB a node at 60 s, 1.5 GB at 10 s.
+
+A full buffer may drop arrivals between two samples. The node drops its
+oldest entries first (`push_bounded`), so each sample also records
+`seenBefore`, how many of its entries an earlier sample showed: while one
+is still there, nothing newer was dropped unseen. `bufferFullSamples`
+counts only full samples with `seenBefore` 0 (for collections before step
+2, every full sample). A burst of 100 in 10 minutes sampled every minute
+leaves 1 014 of 1 024 entries seen before, and loses nothing (tested).
+
 Collect every 60 s for the 24-hour run: 1 440 samples a node is plenty
 for the memory slope, and 100 announcements an hour leave about 2 in each
 interval, far from 1024.

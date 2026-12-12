@@ -34,7 +34,8 @@ Commands (every flag shown is required unless marked optional):
       Appends to OUT/received.jsonl, OUT/status.jsonl, OUT/host.jsonl.
       From /received only the announcements this node had not shown in an
       earlier sample are written (the earliest receivedAtMs of each gene
-      and publisher), with bufferCount, how many /received held: a 24-hour
+      and publisher), with bufferCount, how many /received held, and
+      seenBefore, how many of those an earlier sample showed: a 24-hour
       run would otherwise write the whole buffer, up to 1024 entries, every
       sample (T-252 step 2). What was shown is kept in OUT/.seen/.
 
@@ -240,13 +241,18 @@ cmd_start() {
 # The jq program collect turns /received into one sample with: the entries
 # whose "geneId|publisher" is not a line of $seen, one per key, the one
 # with the earliest receivedAtMs (an entry without one, from an older addon,
-# sorts last); and bufferCount, every entry /received held.
+# sorts last); bufferCount, every entry /received held; and seenBefore, how
+# many of them an earlier sample showed. The node drops its oldest entries
+# first (node.rs push_bounded), so while one shown entry is still there,
+# nothing newer was dropped unseen; a full buffer with seenBefore 0 may have
+# lost arrivals between samples.
 NEW_ARRIVALS='($seen | split("\n") | map(select(. != "") | {key: ., value: true}) | from_entries) as $s
 	| (.announcements | length) as $count
+	| ([.announcements[] | select($s["\(.geneId)|\(.publisher)"] // false)] | length) as $before
 	| [.announcements[] | select(($s["\(.geneId)|\(.publisher)"] // false) | not)]
 	| group_by("\(.geneId)|\(.publisher)")
 	| map(sort_by(.receivedAtMs // 9e15) | .[0])
-	| {machine: $m, node: $n, peerId: $p, t: $t, ok: true, bufferCount: $count, announcements: .}'
+	| {machine: $m, node: $n, peerId: $p, t: $t, ok: true, bufferCount: $count, seenBefore: $before, announcements: .}'
 
 # The started nodes, one "node<TAB>home<TAB>peerId" per line.
 # proc_mem_kb <pid>: "RSSANON PSS" in kB from /proc (Linux), each "null"

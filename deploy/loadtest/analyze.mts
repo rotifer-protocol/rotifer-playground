@@ -87,6 +87,8 @@ export interface ReceivedSample {
   ok: boolean;
   /** How many entries /received held; absent from collections before T-252 step 2, which wrote them all. */
   bufferCount?: number;
+  /** How many of those an earlier sample showed; absent before T-252 step 2. */
+  seenBefore?: number;
   announcements?: { geneId: string; publisher: string; receivedAtMs?: number }[];
 }
 export interface StatusSample {
@@ -324,7 +326,11 @@ export function analyze(r: Records, note: string | null = null): Report {
   let bufferFullSamples = 0;
   for (const s of r.received) {
     if (!s.ok || !s.announcements) continue;
-    if ((s.bufferCount ?? s.announcements.length) >= RECEIVED_BUFFER) bufferFullSamples++;
+    // A full buffer may have dropped arrivals between samples, unless it
+    // still holds one an earlier sample showed: the node drops its oldest
+    // first, so nothing newer than that one was dropped. Collections before
+    // step 2 do not say: any full buffer counts.
+    if ((s.bufferCount ?? s.announcements.length) >= RECEIVED_BUFFER && (s.seenBefore ?? 0) === 0) bufferFullSamples++;
     for (const a of s.announcements) {
       if (typeof a.receivedAtMs !== "number") continue;
       const k = `${nodeKey(s.machine, s.node)}|${a.geneId}|${a.publisher}`;
@@ -642,6 +648,7 @@ const keepReceived = (v: any): ReceivedSample => ({
   t: v.t,
   ok: v.ok,
   ...(typeof v.bufferCount === "number" ? { bufferCount: v.bufferCount } : {}),
+  ...(typeof v.seenBefore === "number" ? { seenBefore: v.seenBefore } : {}),
   ...(Array.isArray(v.announcements)
     ? { announcements: v.announcements.map((a: any) => ({ geneId: a.geneId, publisher: a.publisher, receivedAtMs: a.receivedAtMs })) }
     : {}),
@@ -736,7 +743,7 @@ export function markdown(rep: Report): string {
           `Churn: an announcement is not expected at a node that was stopped when it was published, or within ${b.budgetP90Ms / 1000} s after: ${b.offlinePairs} such pair(s) left out of the broadcast rows. Recovery is the time from the last stopped node answering again to the first announcement from which every later one in the next ${RECOVERY.horizonMs / 60_000} min, taken together, meets the broadcast criterion; it cannot be finer than the gap to the first announcement after the restart.`,
         ]
       : []),
-    `Samples with a full /received buffer (${RECEIVED_BUFFER}; arrivals may have been lost between samples): ${b.bufferFullSamples}.`,
+    `Samples with a full /received buffer (${RECEIVED_BUFFER}) holding nothing an earlier sample showed (arrivals may have been lost between samples): ${b.bufferFullSamples}.`,
     `Clock check: ${c.arrivalsBeforePublication} arrival(s) earlier than their publication${
       c.mostNegativeMs === null ? "" : ` (most −${-c.mostNegativeMs} ms)`
     }, left out of P90 and max; ${c.backwardReadings} same-machine reading pair(s) went backwards${

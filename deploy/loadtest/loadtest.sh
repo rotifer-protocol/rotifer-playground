@@ -82,14 +82,15 @@ Cloud providers read their API token from the file in LOADTEST_TOKEN_FILE
       named lt-<run-id>-burst-<k> and marked "round": "burst" (no search:
       the regular ones measure search, and the burst keeps its pace). Each
       is published in the background, up to LOADTEST_BURST_JOBS (8) at
-      once, so a slow ssh call or a regular announcement does not hold it
-      back; the burst's set start and length go to plan.jsonl, and the
+      once, and each regular one with its search too (one at a time), so a
+      slow ssh call or a regular announcement does not hold it back; the burst's set start and length go to plan.jsonl, and the
       report gives its actual length beside them.
       Churn (all three flags or none): U seconds after run starts, stop P %
       of the workers' nodes (rounded, at least 1), picked at random, and
-      start them again D seconds later, each with its own node key. Each
-      node is sampled just before it stops (its received buffer is lost
-      with it), not while a collection round runs. Each machine records
+      start them again D seconds later, each with its own node key. Once
+      due, its nodes are used for nothing new; the stop waits for what was
+      sent before and for a collection round to end, and samples each node
+      just before it stops it (its received buffer is lost with it). Each machine records
       when each node was sampled, stopped and was back in churn.jsonl.
       No announcement or search comes from a node while it is down. The run
       ends X seconds after the last announcement of both kinds and the
@@ -1047,8 +1048,14 @@ publish_one() {
 	IFS=$'\t' read -r o_name _ o_ip _ <<<"$other"
 	where=other
 	if [[ "$o_name" == "$name" ]]; then where=same; fi
+	local rnd
 	for _ in $(seq 1 50); do
-		search_node="$(pick_search_node "$pub_node" "$nodes" "$where" "$RANDOM")" || {
+		# RANDOM read here, not inside $(...): in a background subshell
+		# (run publishes in the background) bash 3.2 gave a command
+		# substitution the same RANDOM every time, so all 50 tries could
+		# pick the same stopped node.
+		rnd=$RANDOM
+		search_node="$(pick_search_node "$pub_node" "$nodes" "$where" "$rnd")" || {
 			log "search $gene skipped: the publisher is the only node on its machine"
 			return 0
 		}
@@ -1095,6 +1102,13 @@ churn_all() {
 	return "$rc"
 }
 
+# any_alive PID...: whether any of them still runs.
+any_alive() {
+	local pid
+	for pid in "$@"; do if kill -0 "$pid" 2>/dev/null; then return 0; fi; done
+	return 1
+}
+
 # burst_reap: drop the burst publications that have ended from BURST_PIDS.
 burst_reap() {
 	local pid live=()
@@ -1108,11 +1122,11 @@ burst_reap() {
 # running.
 stop_bg() {
 	local pid
-	for pid in ${BURST_PIDS[@]+"${BURST_PIDS[@]}"}; do
+	for pid in ${REGULAR_PID:-} ${BURST_PIDS[@]+"${BURST_PIDS[@]}"}; do
 		if [[ "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$$" ]]; then kill_tree "$pid"; fi
 		wait "$pid" 2>/dev/null || true
 	done
-	BURST_PIDS=()
+	BURST_PIDS=() REGULAR_PID=""
 	stop_round
 	if [[ -n "${churn_pid:-}" ]]; then
 		if [[ "$(ps -o ppid= -p "$churn_pid" 2>/dev/null | tr -d ' ')" == "$$" ]]; then kill_tree "$churn_pid"; fi
@@ -1189,9 +1203,10 @@ cmd_run() {
 	RUN_MAX_DEAD_ROUNDS="${LOADTEST_RUN_MAX_DEAD_ROUNDS:-3}"
 	local dead_rounds=0 round_out="$RUN_DIR/.round.out"
 	round_pid="" churn_pid=""
-	BURST_PIDS=()
-	# churn_state: 0 not yet (or no churn), 1 stopping, 2 down, 3 starting, 4 done.
-	local churn_state=0 churn_up_at=0
+	BURST_PIDS=() REGULAR_PID=""
+	# churn_state: 0 not yet (or no churn), 5 due (waiting to stop), 1
+	# stopping, 2 down, 3 starting, 4 done.
+	local churn_state=0 churn_up_at=0 churn_wait=()
 	((churn)) || churn_state=4
 	# Collection runs in the background, so a slow round never holds back
 	# an announcement; a round still running when the next is due is
@@ -1221,18 +1236,24 @@ cmd_run() {
 			round_pid=""
 			die "stopped publishing at the machines' deadline less $margin_text for fetch, after $k of $FLAG_announcements announcements (publishing fell behind). fetch now, then run down"
 		fi
-		# Churn: stop, wait, start again; each step in the background. The
-		# stop samples each node first, so it waits for a collection round
-		# to end, and no round starts while it runs: both would write the
-		# node's received.jsonl.
-		if ((churn_state == 0 && now >= t0 + churn_after_ms)) && [[ -z "$round_pid" ]]; then
+		# Churn: stop, wait, start again; each step in the background. When
+		# it is due, its nodes count as down at once, so nothing new is
+		# published from or searched on them; the stop waits for what was
+		# sent before that (publishing runs in the background) and for a
+		# collection round to end, and no round starts while it is pending
+		# or running: the stop samples each node, and both would write its
+		# received.jsonl.
+		if ((churn_state == 0 && now >= t0 + churn_after_ms)); then
 			while IFS=$'\t' read -r name ip list; do
 				for i in ${list//,/ }; do DOWN+="$name#$i "; done
 			done <"$RUN_DIR/churn.plan"
+			churn_wait=(${REGULAR_PID:-} ${BURST_PIDS[@]+"${BURST_PIDS[@]}"})
+			churn_state=5
+		elif ((churn_state == 5)) && [[ -z "$round_pid" ]] && ! any_alive ${churn_wait[@]+"${churn_wait[@]}"}; then
 			log "churn: stopping the nodes of $RUN_DIR/churn.plan"
 			churn_all stop-nodes &
 			churn_pid=$!
-			churn_up_at=$((now + churn_down_ms))
+			churn_up_at=$(($(now_ms) + churn_down_ms))
 			churn_state=1
 		elif ((churn_state == 1)) && ! kill -0 "$churn_pid" 2>/dev/null; then
 			wait "$churn_pid" 2>/dev/null || log "churn: stopping failed on a machine (see above)"
@@ -1249,9 +1270,17 @@ cmd_run() {
 			DOWN=" "
 			churn_state=4
 		fi
-		if ((k < FLAG_announcements && now >= next_pub)); then
+		# A regular announcement and its search (three ssh calls) run in the
+		# background, one at a time, so they do not hold back the burst
+		# (rehearsal 12-12: the burst started 2 s late behind one).
+		if [[ -n "$REGULAR_PID" ]] && ! kill -0 "$REGULAR_PID" 2>/dev/null; then
+			wait "$REGULAR_PID" 2>/dev/null || true
+			REGULAR_PID=""
+		fi
+		if ((k < FLAG_announcements && now >= next_pub)) && [[ -z "$REGULAR_PID" ]]; then
 			k=$((k + 1))
-			publish_one regular "lt-$RUN_ID-$k" yes
+			publish_one regular "lt-$RUN_ID-$k" yes &
+			REGULAR_PID=$!
 			next_pub=$((next_pub + FLAG_interval_seconds * 1000))
 		fi
 		# The burst: every one that is due, each in the background, up to
@@ -1267,11 +1296,11 @@ cmd_run() {
 			BURST_PIDS+=("$!")
 			if ((bk == 1)); then log "burst: started"; elif ((bk == burst_n)); then log "burst: $bk sent"; fi
 		done
-		if ((end_ms == 0 && k == FLAG_announcements && bk == burst_n && ${#BURST_PIDS[@]} == 0 && churn_state == 4)); then
+		if ((end_ms == 0 && k == FLAG_announcements && bk == burst_n && ${#BURST_PIDS[@]} == 0 && churn_state == 4)) && [[ -z "$REGULAR_PID" ]]; then
 			end_ms=$(($(now_ms) + FLAG_settle_seconds * 1000))
 		fi
 		if ((now >= next_col)); then
-			if [[ -z "$round_pid" && "$churn_state" != 1 ]]; then
+			if [[ -z "$round_pid" && "$churn_state" != 1 && "$churn_state" != 5 ]]; then
 				collect_round >"$round_out" &
 				round_pid=$!
 			fi

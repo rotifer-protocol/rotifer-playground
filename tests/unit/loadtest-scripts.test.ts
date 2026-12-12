@@ -1662,6 +1662,9 @@ describe("cloud runs past up (fake ssh)", () => {
       expect(plan).toHaveLength(1);
       expect(plan[0].burst).toMatchObject({ announcements: 6, seconds: 3 });
       expect(plan[0].burst.startAtMs).toBeGreaterThan(Date.now() - 120_000);
+      // The regular announcement (three calls, 3 s from the start) runs in
+      // the background too: the burst, due 1 s in, is not held back by it.
+      expect(Math.min(...starts) - plan[0].burst.startAtMs).toBeLessThan(1500);
     }, 60_000);
 
     it("LOADTEST_BURST_JOBS caps the burst publications at once: with 1 it falls behind as before", () => {

@@ -403,10 +403,11 @@ deploy/loadtest/loadtest.sh run --run-dir /tmp/lt --announcements 2400 --interva
   `lt-<run-id>-<k>`) and recorded with `"round": "burst"`. They are not
   looked up: the regular ones measure search, and each lookup costs two more
   ssh calls, which would slow the burst. Each goes out in the background,
-  up to `LOADTEST_BURST_JOBS` (8) at once, so neither a slow ssh call nor a
-  regular announcement (three ssh calls with its search) holds it back:
-  one at a time, the local rehearsal of 12-12 sent 10 set over 10 s in
-  40 s. On b3-1f's cloud machines one announce took about 1.5 s through the
+  up to `LOADTEST_BURST_JOBS` (8) at once, and so does each regular
+  announcement with its search (three ssh calls; one at a time), so
+  neither a slow ssh call nor a regular announcement holds the burst back:
+  in turn with them, one at a time, the local rehearsal of 12-12 sent 10
+  set over 10 s in 40 s. On b3-1f's cloud machines one announce took about 1.5 s through the
   proxy (announce to the search's start: 3.1 s median, two calls), against
   6 s a burst announcement at 100 in 10 minutes. `run` writes the burst's
   set start and length to `plan.jsonl`; the report's burst row gives how
@@ -420,8 +421,10 @@ deploy/loadtest/loadtest.sh run --run-dir /tmp/lt --announcements 2400 --interva
   `start-nodes`: same HOME, port, node key (so the same peer ID) and
   bootstrap addresses as `start` gave them. A node's `/received` buffer is
   in memory and goes with it, so `stop-nodes` samples each node just
-  before it stops it, as `collect` does; `run` starts the stop only when no
-  collection round is running, and none while it runs. Without that
+  before it stops it, as `collect` does. When churn is due, `run` counts
+  its nodes as down at once (nothing new is published from or searched on
+  them), and starts the stop once what was sent before has ended and no
+  collection round runs; no round starts meanwhile. Without that
   sample, the 12-12 rehearsal counted 9 pairs missing that had arrived
   after the last collection, up to 20 s before the stop. Each machine
   records in `churn.jsonl` when each node was sampled (`sampledAtMs`, null

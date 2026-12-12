@@ -1636,6 +1636,71 @@ describe("cloud runs past up (fake ssh)", () => {
       }
     }, 60_000);
 
+    /** ssh call i's [start, end] in ms (FAKE_TIMES). */
+    const span = (log: string, i: number) => readFileSync(join(log, `ssh.${i + 1}.time`), "utf-8").trim().split(" ").map(Number);
+    const burstStarts = (log: string) =>
+      scripts(log)
+        .map((x, i) => [x, i] as const)
+        .filter(([x]) => /'announce'/.test(x) && arg(x, "round") === "burst")
+        .map(([, i]) => span(log, i)[0]);
+    const paceArgs = (dir: string) => [
+      "run", "--run-dir", dir, "--announcements", "1", "--interval-seconds", "1", "--collect-seconds", "60", "--settle-seconds", "0",
+      "--burst-announcements", "6", "--burst-seconds", "3", "--burst-after-seconds", "1",
+    ];
+
+    it("publishes the burst in the background, so it keeps its pace though each call takes 1 s; plan.jsonl says what was set (rehearsal 12-12)", () => {
+      // Set: 6 in 3 s, one every 0.5 s, 2.5 s first to last. One at a time,
+      // each ssh call 1 s, they would take at least 5 s.
+      const { dir, log, env } = cloudRun("run-burst-pace");
+      const r = sh("loadtest.sh", paceArgs(dir), { ...env, FAKE_SSH_DELAY: "1", FAKE_TIMES: "1" });
+      expect(r.code, r.err).toBe(0);
+      expect(r.out).toContain("run: burst: 6 announcement(s) published");
+      const starts = burstStarts(log);
+      expect(starts).toHaveLength(6);
+      expect(Math.max(...starts) - Math.min(...starts)).toBeLessThan(4000);
+      const plan = readFileSync(join(dir, "plan.jsonl"), "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+      expect(plan).toHaveLength(1);
+      expect(plan[0].burst).toMatchObject({ announcements: 6, seconds: 3 });
+      expect(plan[0].burst.startAtMs).toBeGreaterThan(Date.now() - 120_000);
+      // The regular announcement (three calls, 3 s from the start) runs in
+      // the background too: the burst, due 1 s in, is not held back by it.
+      expect(Math.min(...starts) - plan[0].burst.startAtMs).toBeLessThan(1500);
+    }, 60_000);
+
+    it("LOADTEST_BURST_JOBS caps the burst publications at once: with 1 it falls behind as before", () => {
+      const { dir, log, env } = cloudRun("run-burst-one");
+      const r = sh("loadtest.sh", paceArgs(dir), { ...env, FAKE_SSH_DELAY: "1", FAKE_TIMES: "1", LOADTEST_BURST_JOBS: "1" });
+      expect(r.code, r.err).toBe(0);
+      const starts = burstStarts(log);
+      expect(starts).toHaveLength(6);
+      expect(Math.max(...starts) - Math.min(...starts)).toBeGreaterThanOrEqual(5000);
+      const bad = sh("loadtest.sh", paceArgs(dir), { ...env, LOADTEST_BURST_JOBS: "0" });
+      expect(bad.code).toBe(1);
+      expect(bad.err).toContain("LOADTEST_BURST_JOBS must be a whole number of 1 or more");
+    }, 60_000);
+
+    it("stops the churned nodes only when no collection round runs, and starts none meanwhile: the stop samples them (rehearsal 12-12)", () => {
+      // Each collect call takes 3 s; churn is due 1 s in, inside the first round.
+      const { dir, log, env } = cloudRun("run-churn-round", "CLI=/usr/local/bin/rotifer\n");
+      const r = sh(
+        "loadtest.sh",
+        [
+          "run", "--run-dir", dir, "--announcements", "1", "--interval-seconds", "1", "--collect-seconds", "1", "--settle-seconds", "0",
+          "--churn-percent", "20", "--churn-down-seconds", "2", "--churn-after-seconds", "1",
+        ],
+        { ...env, FAKE_NODES: "10", FAKE_COLLECT_SECONDS: "3", FAKE_TIMES: "1" },
+      );
+      expect(r.code, r.err).toBe(0);
+      const all = scripts(log);
+      const of = (re: RegExp) => all.map((x, i) => [x, i] as const).filter(([x]) => re.test(x)).map(([, i]) => span(log, i));
+      const stops = of(/'stop-nodes'/);
+      const collects = of(/'collect'/);
+      expect(stops).toHaveLength(1);
+      expect(collects.length).toBeGreaterThanOrEqual(2);
+      const [s0, s1] = stops[0];
+      for (const [a, b] of collects) expect(b <= s0 || a >= s1, `collect ${a}–${b} overlaps the stop ${s0}–${s1}`).toBe(true);
+    }, 60_000);
+
     it("refuses a burst or churn asked for by halves, before publishing", () => {
       const { dir, log, env } = cloudRun("run-burst-half", "CLI=/usr/local/bin/rotifer\n");
       const r = sh("loadtest.sh", runArgs(dir, ["--burst-announcements", "5"]), env);
@@ -2944,6 +3009,58 @@ describe("node-host.sh collect writes only new arrivals; stop-nodes and start-no
       if (c.event === "stop") expect(c.doneAtMs).toBeGreaterThanOrEqual(c.atMs);
       else expect(c.readyAtMs).toBeGreaterThanOrEqual(c.atMs);
     }
+  });
+
+  it("stop-nodes samples each node's /received just before stopping it, and records when (rehearsal 12-12)", async () => {
+    // The buffer is in memory and goes with the node: without this sample,
+    // what arrived since the last collection was lost and counted missing.
+    const root = join(ROOT, "nh-churn-sample");
+    const out = join(root, "out");
+    const cli = join(root, "rotifer");
+    mkdirSync(root, { recursive: true });
+    // A fake CLI: `network stop` removes daemon.json and logs when.
+    writeFileSync(
+      cli,
+      [
+        "#!/bin/bash",
+        'echo "$HOME $* $(perl -MTime::HiRes=time -e \'printf "%d", time*1000\')" >>"$CLI_LOG"',
+        '[ "$1 $2" = "network stop" ] && rm -f "$HOME/.rotifer/daemon.json"',
+        "exit 0",
+        "",
+      ].join("\n"),
+    );
+    chmodSync(cli, 0o755);
+    const h1 = join(root, "node-1");
+    const h2 = join(root, "node-2");
+    mkdirSync(join(h1, ".rotifer"), { recursive: true });
+    mkdirSync(join(h2, ".rotifer"), { recursive: true });
+    let buffer: unknown[] = [{ geneId: G(1), publisher: "P9", receivedAtMs: 100 }];
+    writeFileSync(join(h1, ".rotifer", "daemon.json"), JSON.stringify({ port: await daemon("P1", () => buffer), token: "t", pid: 1 }));
+    // Node 2 does not answer: no daemon.json.
+    writeFileSync(join(root, "nodes.tsv"), nodesTsv([[1, h1, "P1"], [2, h2, "P2"]]));
+    const env = { CLI_LOG: join(root, "cli.log") };
+    expect((await run(["collect", "--root", root, "--machine", "m", "--out", out])).code).toBe(0);
+    // G2 arrives after that collection, then the nodes are stopped.
+    buffer = [...buffer, { geneId: G(2), publisher: "P9", receivedAtMs: 200 }];
+    const stop = await run(["stop-nodes", "--cli", cli, "--root", root, "--machine", "m", "--nodes", "1,2", "--out", out], env);
+    expect(stop.code, stop.err).toBe(0);
+    const samples = readFileSync(join(out, "received.jsonl"), "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+    const n1 = samples.filter((x) => x.node === 1);
+    const n2 = samples.filter((x) => x.node === 2);
+    // Node 1: the collection, then the sample before the stop, holding G2 alone (new).
+    expect(n1).toHaveLength(2);
+    expect(n1[1]).toMatchObject({ ok: true, announcements: [{ geneId: G(2), publisher: "P9", receivedAtMs: 200 }] });
+    // Node 2: failed in the collection and again before its stop, and stopped all the same.
+    expect(n2.map((x) => x.ok)).toEqual([false, false]);
+    const churn = readFileSync(join(out, "churn.jsonl"), "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+    expect(churn.map((c) => [c.event, c.node])).toEqual([["stop", 1], ["stop", 2]]);
+    expect(churn[0].sampledAtMs).toBe(n1[1].t);
+    expect(churn[0].sampledAtMs).toBeLessThanOrEqual(churn[0].atMs);
+    expect(churn[1].sampledAtMs).toBeNull();
+    const stopped = readFileSync(env.CLI_LOG, "utf-8").trim().split("\n");
+    expect(stopped.map((l) => l.split(" ").slice(0, 3).join(" "))).toEqual([`${h1} network stop`, `${h2} network stop`]);
+    // The sample was taken before node 1 was stopped.
+    expect(Number(stopped[0].split(" ")[3])).toBeGreaterThanOrEqual(churn[0].sampledAtMs);
   });
 
   it("start-nodes records a node that does not come back, and fails naming it", async () => {

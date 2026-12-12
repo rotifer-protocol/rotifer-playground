@@ -45,9 +45,11 @@ Commands (every flag shown is required unless marked optional):
       "round": R (regular when not given; loadtest.sh run's burst: burst).
 
   stop-nodes --cli PATH --root DIR --machine NAME --nodes I,J,... --out DIR
-      Stop those nodes (loadtest.sh run's churn). Appends one line per node
-      to OUT/churn.jsonl: {"event": "stop", "atMs": time just before the
-      stop, "doneAtMs": when it returned}.
+      Stop those nodes (loadtest.sh run's churn). Each node's /received is
+      sampled first, as collect does (it is held in memory and lost with
+      the node). Appends one line per node to OUT/churn.jsonl: {"event":
+      "stop", "sampledAtMs": that sample's time (null when it failed),
+      "atMs": time just before the stop, "doneAtMs": when it returned}.
 
   start-nodes --cli PATH --root DIR --machine NAME --nodes I,J,... --out DIR
       Start those nodes again, each with its own HOME, port and node key
@@ -271,28 +273,38 @@ started_nodes() {
 	awk -F'\t' 'NR > 1 { print $2 "\t" $3 "\t" $5 }' "$tsv"
 }
 
+# sample_received NODE HOME PEER: one /received sample of that node into
+# OUT/received.jsonl, only what it has not shown before; SAMPLE_T is when.
+# Fails when the node did not answer (a failed sample is recorded).
+sample_received() {
+	local node="$1" home="$2" peer="$3" body seen line
+	mkdir -p "$FLAG_out/.seen"
+	SAMPLE_T="$(now_ms)"
+	if body="$(daemon_call "$home" GET /received 2>/dev/null)" && jq -e '.announcements' >/dev/null 2>&1 <<<"$body"; then
+		# Only what this node has not shown before; then remember it.
+		seen="$FLAG_out/.seen/node-$node"
+		[[ -f "$seen" ]] || : >"$seen"
+		line="$(jq -c --arg m "$FLAG_machine" --argjson n "$node" --arg p "$peer" --argjson t "$SAMPLE_T" --rawfile seen "$seen" \
+			"$NEW_ARRIVALS" <<<"$body")" || die "node $node: could not read its /received"
+		printf '%s\n' "$line" >>"$FLAG_out/received.jsonl"
+		jq -r '.announcements[] | "\(.geneId)|\(.publisher)"' <<<"$line" >>"$seen"
+		return 0
+	fi
+	jq -nc --arg m "$FLAG_machine" --argjson n "$node" --arg p "$peer" --argjson t "$SAMPLE_T" \
+		'{machine: $m, node: $n, peerId: $p, t: $t, ok: false}' >>"$FLAG_out/received.jsonl"
+	return 1
+}
+
 cmd_collect() {
 	parse_flags "$@"
 	require root machine out
 	need_tools
 	[[ -f "$FLAG_root/nodes.tsv" ]] || die "no $FLAG_root/nodes.tsv: start nodes under --root $FLAG_root first"
 	mkdir -p "$FLAG_out"
-	local node home peer t body pid ps_line rss cpu anon pss seen line
-	mkdir -p "$FLAG_out/.seen"
+	local node home peer t body pid ps_line rss cpu anon pss
 	while IFS=$'\t' read -r node home peer; do
-		t="$(now_ms)"
-		if body="$(daemon_call "$home" GET /received 2>/dev/null)" && jq -e '.announcements' >/dev/null 2>&1 <<<"$body"; then
-			# Only what this node has not shown before; then remember it.
-			seen="$FLAG_out/.seen/node-$node"
-			[[ -f "$seen" ]] || : >"$seen"
-			line="$(jq -c --arg m "$FLAG_machine" --argjson n "$node" --arg p "$peer" --argjson t "$t" --rawfile seen "$seen" \
-				"$NEW_ARRIVALS" <<<"$body")" || die "node $node: could not read its /received"
-			printf '%s\n' "$line" >>"$FLAG_out/received.jsonl"
-			jq -r '.announcements[] | "\(.geneId)|\(.publisher)"' <<<"$line" >>"$seen"
-		else
-			jq -nc --arg m "$FLAG_machine" --argjson n "$node" --arg p "$peer" --argjson t "$t" \
-				'{machine: $m, node: $n, peerId: $p, t: $t, ok: false}' >>"$FLAG_out/received.jsonl"
-		fi
+		sample_received "$node" "$home" "$peer" || true
+		t="$SAMPLE_T"
 		pid="$(jq -r '.pid // empty' "$home/.rotifer/daemon.json" 2>/dev/null || true)"
 		rss=null
 		cpu=null
@@ -419,15 +431,20 @@ cmd_stop_nodes() {
 	require cli root machine nodes out
 	need_tools
 	mkdir -p "$FLAG_out"
-	local i home peer t0 t1 list
+	local i home peer t0 t1 list sampled
 	list="$(node_list)" || exit 1
 	for i in $list; do
 		IFS=$'\t' read -r home peer <<<"$(node_line "$i")"
+		# Its /received lives in memory and goes with it: sample it first,
+		# or what arrived since the last collection is lost and counted
+		# missing (rehearsal 12-12: 9 pairs, up to 20 s of arrivals).
+		sampled=null
+		if sample_received "$i" "$home" "$peer"; then sampled="$SAMPLE_T"; fi
 		t0="$(now_ms)"
 		HOME="$home" "$FLAG_cli" network stop >/dev/null 2>&1 || true
 		t1="$(now_ms)"
-		jq -nc --arg m "$FLAG_machine" --argjson n "$i" --arg p "$peer" --argjson t0 "$t0" --argjson t1 "$t1" \
-			'{machine: $m, node: $n, peerId: $p, event: "stop", atMs: $t0, doneAtMs: $t1}' >>"$FLAG_out/churn.jsonl"
+		jq -nc --arg m "$FLAG_machine" --argjson n "$i" --arg p "$peer" --argjson s "$sampled" --argjson t0 "$t0" --argjson t1 "$t1" \
+			'{machine: $m, node: $n, peerId: $p, event: "stop", sampledAtMs: $s, atMs: $t0, doneAtMs: $t1}' >>"$FLAG_out/churn.jsonl"
 	done
 	printf 'stopped node(s) %s on %s\n' "$FLAG_nodes" "$FLAG_machine"
 }

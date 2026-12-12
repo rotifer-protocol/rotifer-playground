@@ -27,13 +27,21 @@
  * runs before that fix (b3-0i: 12 of 120) did.
  *
  * Burst: announcements marked "round": "burst" (loadtest.sh run's
- * --burst-*) get their own broadcast row, with how long the burst took.
+ * --burst-*) get their own broadcast row, with how long the burst took
+ * beside how long it was set to take (plan.jsonl), and whether it fell
+ * behind: it did when it started more than one set gap late or took more
+ * than one set gap longer than set.
  *
  * Churn (loadtest.sh run's --churn-*): each machine's churn.jsonl says when
  * each stopped node stopped and when its /status answered again. A node is
  * not expected to receive an announcement published while it was down, or
  * up to the P90 budget (5 s) before it stopped: those pairs are counted as
- * offline, not missing. Recovery: R is when the last stopped node answered
+ * offline, not missing. Its /received buffer is in memory and goes with it,
+ * so what arrived after its last answered sample before the stop is never
+ * seen: an announcement published from 5 s before that sample on that no
+ * sample shows at the node is left out too (churn.unobservedPairs), not
+ * counted missing. node-host.sh stop-nodes samples each node just before
+ * it stops (sampledAtMs), which closes that gap; runs before 12-12 did not. Recovery: R is when the last stopped node answered
  * again. Over the announcements published from R to R + 20 minutes, the
  * first one from which all the rest, taken together, meet the broadcast
  * criterion (P90 < 5 s, none missing) marks recovery; the report gives its
@@ -134,6 +142,12 @@ export interface Churn {
   doneAtMs?: number;
   /** start: when its /status answered again; null when it did not. */
   readyAtMs?: number | null;
+  /** stop: when its /received was sampled just before; null when that failed, absent before 12-12. */
+  sampledAtMs?: number | null;
+}
+/** plan.jsonl: what run was asked for, on the orchestrator's clock. */
+export interface Plan {
+  burst?: { announcements: number; seconds: number; startAtMs: number };
 }
 export interface Search {
   machine: string;
@@ -157,6 +171,7 @@ export interface Records {
   search: Search[];
   clocks: Clock[];
   churn?: Churn[];
+  plan?: Plan[];
 }
 
 /** Nearest-rank percentile, p in (0, 100]; null for no values. */
@@ -239,6 +254,13 @@ export interface Report {
     announcements: number;
     /** First to last publication of the burst. */
     seconds: number;
+    /** What run was asked for (plan.jsonl); null for runs before 12-12. */
+    setAnnouncements: number | null;
+    setSeconds: number | null;
+    /** First publication against its set start. */
+    startLateSeconds: number | null;
+    /** Started more than one set gap late, or took more than one set gap longer than set; null without a plan. */
+    behind: boolean | null;
     pairsExpected: number;
     missing: number;
     missingRatio: number | null;
@@ -263,6 +285,13 @@ export interface Report {
     pass: boolean | null;
     /** Samples that failed while their node was stopped on purpose: not counted in crashes.failedSamples. */
     plannedDownSamples: number;
+    /** Stops whose node was sampled just before (node-host.sh stop-nodes), of all stops. */
+    stopsSampled: number;
+    stops: number;
+    /** Longest time from a node's last answered /received sample to its stop. */
+    unobservedMaxSeconds: number | null;
+    /** Of broadcast.offlinePairs: left out only because they fell in that gap, not seen either way. */
+    unobservedPairs: number;
   } | null;
   memory: {
     /** Routing table + message caches + DHT store, the RFC's 50 MB: max over nodes and samples. */
@@ -340,28 +369,52 @@ export function analyze(r: Records, note: string | null = null): Report {
   }
 
   // Churn: each stopped node's time down, [stop, answered again] on the
-  // orchestrator's clock (Infinity when it never answered again).
-  const down = new Map<string, [number, number][]>();
-  const open = new Map<string, number>();
+  // orchestrator's clock (Infinity when it never answered again), and
+  // "seen", its last answered /received sample at or before the stop: what
+  // arrived after that went with the node.
+  const churnEvents = [...(r.churn ?? [])].map((c) => ({ ...c, at: onOrchestrator(c.machine, c.atMs) })).sort((x, y) => x.at - y.at);
+  const churned = new Set(churnEvents.map((c) => nodeKey(c.machine, c.node)));
+  const sampleTimes = new Map<string, number[]>();
+  for (const s of r.received) {
+    if (!s.ok || !churned.has(nodeKey(s.machine, s.node))) continue;
+    const k = nodeKey(s.machine, s.node);
+    sampleTimes.set(k, [...(sampleTimes.get(k) ?? []), onOrchestrator(s.machine, s.t)]);
+  }
+  const lastSampleBy = (k: string, at: number) => {
+    let last = -Infinity;
+    for (const t of sampleTimes.get(k) ?? []) if (t <= at && t > last) last = t;
+    return last === -Infinity ? at : last;
+  };
+  type Window = { seen: number; stop: number; to: number };
+  const down = new Map<string, Window[]>();
+  const open = new Map<string, Window>();
   let notBack = 0;
-  for (const c of [...(r.churn ?? [])].map((c) => ({ ...c, at: onOrchestrator(c.machine, c.atMs) })).sort((x, y) => x.at - y.at)) {
+  let stops = 0;
+  let stopsSampled = 0;
+  for (const c of churnEvents) {
     const k = nodeKey(c.machine, c.node);
     if (c.event === "stop") {
-      if (!open.has(k)) open.set(k, c.at);
+      stops++;
+      if (typeof c.sampledAtMs === "number") stopsSampled++;
+      if (!open.has(k)) open.set(k, { seen: lastSampleBy(k, c.at), stop: c.at, to: Infinity });
     } else if (open.has(k)) {
       const to = typeof c.readyAtMs === "number" ? onOrchestrator(c.machine, c.readyAtMs) : Infinity;
-      down.set(k, [...(down.get(k) ?? []), [open.get(k)!, to]]);
+      down.set(k, [...(down.get(k) ?? []), { ...open.get(k)!, to }]);
       open.delete(k);
       if (to === Infinity) notBack++;
     }
   }
-  for (const [k, from] of open) {
-    down.set(k, [...(down.get(k) ?? []), [from, Infinity]]);
+  for (const [k, w] of open) {
+    down.set(k, [...(down.get(k) ?? []), w]);
     notBack++;
   }
-  // Down at a publication, or within the P90 budget after it.
+  // Down at a publication, or within the P90 budget after it. Earlier, from
+  // the P90 budget before the last sample on, an arrival would have fallen
+  // after that sample: not seen either way when no sample shows it.
   const offlineAt = (k: string, published: number) =>
-    (down.get(k) ?? []).some(([from, to]) => published >= from - BUDGETS.broadcastP90Ms && published <= to);
+    (down.get(k) ?? []).some((w) => published >= w.stop - BUDGETS.broadcastP90Ms && published <= w.to);
+  const unobservedAt = (k: string, published: number) =>
+    (down.get(k) ?? []).some((w) => published >= w.seen - BUDGETS.broadcastP90Ms && published < w.stop - BUDGETS.broadcastP90Ms);
 
   // Each announcement against every other node that was up at the time:
   // answered at or before the publication and again at or after it, and not
@@ -373,6 +426,7 @@ export function analyze(r: Records, note: string | null = null): Report {
     let expected = 0;
     let missing = 0;
     let offline = 0;
+    let unobserved = 0;
     for (const p of pubs) {
       const published = pubAt(p);
       for (const [k, from] of okFrom) {
@@ -382,8 +436,13 @@ export function analyze(r: Records, note: string | null = null): Report {
           offline++;
           continue;
         }
-        expected++;
         const at = arrival.get(`${k}|${p.geneId}|${p.peerId}`);
+        if (at === undefined && unobservedAt(k, published)) {
+          offline++;
+          unobserved++;
+          continue;
+        }
+        expected++;
         if (at === undefined) missing++;
         else if (at < published) negative.push(at - published);
         else delays.push(at - published);
@@ -394,6 +453,7 @@ export function analyze(r: Records, note: string | null = null): Report {
       expected,
       missing,
       offline,
+      unobserved,
       delays,
       negative,
       p90,
@@ -408,13 +468,26 @@ export function analyze(r: Records, note: string | null = null): Report {
   const burstPubs = r.published.filter((p) => p.round === "burst");
   const burstTimes = burstPubs.map(pubAt);
   const burstB = burstPubs.length ? broadcastOf(burstPubs) : null;
+  const burstPlan = (r.plan ?? []).find((p) => p.burst)?.burst ?? null;
+  let burstPace: { startLate: number; behind: boolean } | null = null;
+  if (burstPlan && burstTimes.length) {
+    const gap = (burstPlan.seconds * 1000) / burstPlan.announcements;
+    const startLate = minOf(burstTimes) - burstPlan.startAtMs;
+    const took = maxOf(burstTimes) - minOf(burstTimes);
+    const setTook = gap * (burstPlan.announcements - 1);
+    burstPace = {
+      startLate,
+      behind: startLate > gap || took > setTook + gap || burstPubs.length < burstPlan.announcements,
+    };
+  }
 
   // Recovery after churn.
   let churnReport: Report["churn"] = null;
   if (down.size) {
     const allBack = notBack === 0;
-    const firstStop = minOf([...down.values()].flat().map(([from]) => from));
-    const restart = allBack ? maxOf([...down.values()].flat().map(([, to]) => to)) : null;
+    const windows = [...down.values()].flat();
+    const firstStop = minOf(windows.map((w) => w.stop));
+    const restart = allBack ? maxOf(windows.map((w) => w.to)) : null;
     let recovery: number | null = null;
     let firstAfter: number | null = null;
     let after: Published[] = [];
@@ -443,6 +516,10 @@ export function analyze(r: Records, note: string | null = null): Report {
       deadlineSeconds: RECOVERY.deadlineMs / 1000,
       pass: restart === null ? false : after.length === 0 ? null : recovery !== null && recovery <= RECOVERY.deadlineMs,
       plannedDownSamples: 0,
+      stopsSampled,
+      stops,
+      unobservedMaxSeconds: Math.round(maxOf(windows.map((w) => w.stop - w.seen)) / 100) / 10,
+      unobservedPairs: all.unobserved,
     };
   }
 
@@ -468,7 +545,7 @@ export function analyze(r: Records, note: string | null = null): Report {
     for (const s of samples) {
       if (s.ok) continue;
       const t = onOrchestrator(s.machine, s.t);
-      if ((down.get(k) ?? []).some(([from, to]) => t >= from && t <= to)) plannedDownSamples++;
+      if ((down.get(k) ?? []).some((w) => t >= w.stop && t <= w.to)) plannedDownSamples++;
       else failedSamples++;
     }
     if (samples.length > 0 && !samples[samples.length - 1].ok) nodesDown.push(k);
@@ -560,6 +637,10 @@ export function analyze(r: Records, note: string | null = null): Report {
     burst: burstB && {
       announcements: burstPubs.length,
       seconds: Math.round((maxOf(burstTimes) - minOf(burstTimes)) / 100) / 10,
+      setAnnouncements: burstPlan?.announcements ?? null,
+      setSeconds: burstPlan?.seconds ?? null,
+      startLateSeconds: burstPace === null ? null : Math.round(burstPace.startLate / 100) / 10,
+      behind: burstPace?.behind ?? null,
       pairsExpected: burstB.expected,
       missing: burstB.missing,
       missingRatio: burstB.expected === 0 ? null : round(burstB.missing / burstB.expected, 4),
@@ -671,7 +752,7 @@ const keepStatus = (v: any): StatusSample => ({
 
 /** Every machine directory's records, plus clocks.jsonl at the top. */
 export function readResults(dir: string): Records {
-  const r: Records = { received: [], status: [], host: [], published: [], search: [], clocks: [], churn: [] };
+  const r: Records = { received: [], status: [], host: [], published: [], search: [], clocks: [], churn: [], plan: [] };
   // push(...big) overflows the stack past about 100 000 items: concat.
   const add = <T,>(to: T[], from: T[]) => {
     for (const x of from) to.push(x);
@@ -687,7 +768,17 @@ export function readResults(dir: string): Records {
     add(r.churn!, readJsonl<Churn>(join(sub, "churn.jsonl")));
   }
   add(r.clocks, readJsonl<Clock>(join(dir, "clocks.jsonl")));
+  add(r.plan!, readJsonl<Plan>(join(dir, "plan.jsonl")));
   return r;
+}
+
+/** The burst row's label: what was published, and against what was set. */
+function burstPaceText(b: NonNullable<Report["burst"]>): string {
+  const sent = `${b.announcements} announcements in ${b.seconds} s`;
+  if (b.setSeconds === null || b.setAnnouncements === null) return sent;
+  const set = `set ${b.setAnnouncements} in ${b.setSeconds} s`;
+  if (!b.behind) return `${sent} (${set})`;
+  return `${sent} (${set}; **fell behind**, started ${b.startLateSeconds} s late)`;
 }
 
 const verdict = (pass: boolean | null) => (pass === null ? "no data" : pass ? "within" : "OVER");
@@ -710,7 +801,7 @@ export function markdown(rep: Report): string {
     `| Broadcast, missing | ${b.missing} of ${b.pairsExpected} (${b.missingRatio ?? "–"}) | 0 | |`,
     ...(rep.burst
       ? [
-          `| Burst: ${rep.burst.announcements} announcements in ${rep.burst.seconds} s, P90 (missing) | ${rep.burst.p90Ms ?? "–"} ms (max ${rep.burst.maxMs ?? "–"} ms; missing ${rep.burst.missing} of ${rep.burst.pairsExpected}) | < ${b.budgetP90Ms} ms, none missing | ${verdict(rep.burst.pass)}${clockNote} |`,
+          `| Burst: ${burstPaceText(rep.burst)}, P90 (missing) | ${rep.burst.p90Ms ?? "–"} ms (max ${rep.burst.maxMs ?? "–"} ms; missing ${rep.burst.missing} of ${rep.burst.pairsExpected}) | < ${b.budgetP90Ms} ms, none missing | ${verdict(rep.burst.pass)}${clockNote} |`,
         ]
       : []),
     ...(rep.churn
@@ -740,7 +831,11 @@ export function markdown(rep: Report): string {
     }.`,
     ...(rep.churn
       ? [
-          `Churn: an announcement is not expected at a node that was stopped when it was published, or within ${b.budgetP90Ms / 1000} s after: ${b.offlinePairs} such pair(s) left out of the broadcast rows. Recovery is the time from the last stopped node answering again to the first announcement from which every later one in the next ${RECOVERY.horizonMs / 60_000} min, taken together, meets the broadcast criterion; it cannot be finer than the gap to the first announcement after the restart.`,
+          `Churn: an announcement is not expected at a node that was stopped when it was published, or within ${b.budgetP90Ms / 1000} s after: ${b.offlinePairs} such pair(s) left out of the broadcast rows${
+            rep.churn.unobservedPairs
+              ? `, ${rep.churn.unobservedPairs} of them published earlier but not seen: they would have arrived after the node's last /received sample before its stop, and the buffer goes with the node`
+              : ""
+          }. Stopped nodes sampled just before their stop: ${rep.churn.stopsSampled} of ${rep.churn.stops}; longest gap from the last sample to the stop: ${rep.churn.unobservedMaxSeconds ?? "–"} s. Recovery is the time from the last stopped node answering again to the first announcement from which every later one in the next ${RECOVERY.horizonMs / 60_000} min, taken together, meets the broadcast criterion; it cannot be finer than the gap to the first announcement after the restart.`,
         ]
       : []),
     `Samples with a full /received buffer (${RECEIVED_BUFFER}) holding nothing an earlier sample showed (arrivals may have been lost between samples): ${b.bufferFullSamples}.`,

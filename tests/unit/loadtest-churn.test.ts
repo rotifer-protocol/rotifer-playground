@@ -91,6 +91,14 @@ describe("analyze: churn (T-252 step 2)", () => {
       pass: true,
       // P3's failed sample at 40 000 fell while it was stopped.
       plannedDownSamples: 1,
+      // Added 12-12: this stop record has no sampledAtMs (a run before
+      // stop-nodes sampled first); P3's last answered sample before its stop
+      // at 30 000 was at 0. G1 (10 000) fell in that gap but a sample shows
+      // it at P3, so it counts: no pair left out for the gap.
+      stops: 1,
+      stopsSampled: 0,
+      unobservedMaxSeconds: 30,
+      unobservedPairs: 0,
     });
     expect(rep.crashes).toEqual({ nodesDown: [], failedSamples: 0 });
   });
@@ -164,6 +172,8 @@ describe("analyze: the burst round's own row (T-252 step 2)", () => {
     // Delays: G4 at P1 100, at P3 200; G5 at P2 100, at P3 300. P90 of four (nearest rank) = 300.
     expect(rep.burst).toEqual({
       announcements: 2, seconds: 10, pairsExpected: 4, missing: 0, missingRatio: 0, p90Ms: 300, maxMs: 300, pass: true,
+      // Added 12-12: no plan.jsonl here, so nothing to set the pace against.
+      setAnnouncements: null, setSeconds: null, startLateSeconds: null, behind: null,
     });
     expect(markdown(rep)).toContain("| Burst: 2 announcements in 10 s, P90 (missing) | 300 ms (max 300 ms; missing 0 of 4) | < 5000 ms, none missing | within |");
   });
@@ -220,5 +230,88 @@ describe("analyze at 24-hour scale (T-252 step 2)", () => {
     }
     const rep = analyze(r);
     expect(rep.broadcast).toMatchObject({ pairsExpected: N * (N - 1), missing: 0, p90Ms: 100, maxMs: 100 });
+  });
+});
+
+describe("analyze: the gap from a stopped node's last sample to its stop (rehearsal 12-12)", () => {
+  // The /received buffer is in memory and goes with the node: what arrived
+  // after its last sample before the stop is never seen. churned(): P3's last
+  // answered sample before its stop at 30 000 is at 0. G8 by P1 at 20 000
+  // reaches P2 at 20 100; no sample shows it at P3.
+  const withG8 = () => {
+    const r = churned();
+    r.published.push({ machine: "m1", node: 1, peerId: "P1", gene: "g8", geneId: g(8), publishedAtMs: 20_000, round: "regular" });
+    r.received.push({ machine: "m1", node: 2, peerId: "P2", t: 900_000, ok: true, announcements: [{ geneId: g(8), publisher: "P1", receivedAtMs: 20_100 }] });
+    return r;
+  };
+
+  it("a pair no sample shows, published from 5 s before the node's last sample before its stop on, is left out, not missing", () => {
+    const rep = analyze(withG8());
+    // Pairs: the 9 of churned() plus G8 at P2 = 10. G8 at P3 falls in the
+    // gap (published at or after 0 − 5 000, before 30 000 − 5 000) and no
+    // sample shows it: left out with G2 at P3, so offline 2. G1 (10 000) is
+    // in the gap too, but a sample shows it at P3: it counts. Missing: G3 only.
+    expect(rep.broadcast).toMatchObject({ pairsExpected: 10, missing: 1, offlinePairs: 2 });
+    expect(rep.churn).toMatchObject({ stops: 1, stopsSampled: 0, unobservedMaxSeconds: 30, unobservedPairs: 1 });
+    expect(markdown(rep)).toContain("2 such pair(s) left out of the broadcast rows, 1 of them published earlier but not seen");
+    expect(markdown(rep)).toContain("Stopped nodes sampled just before their stop: 0 of 1; longest gap from the last sample to the stop: 30 s.");
+  });
+
+  it("a sample just before the stop closes the gap: a pair it does not show counts missing", () => {
+    const r = withG8();
+    // stop-nodes sampled P3 at 29 900 (m2's clock: 30 900); G8 is not in it.
+    r.received.push({ machine: "m2", node: 1, peerId: "P3", t: 30_900, ok: true, bufferCount: 1, seenBefore: 1, announcements: [] });
+    r.churn![0] = { ...r.churn![0], sampledAtMs: 30_900 };
+    const rep = analyze(r);
+    // G8 at 20 000 is before 29 900 − 5 000: expected at P3 and missing.
+    // Pairs 11 (G8 at P2 and P3), missing G3 and G8 at P3; offline: G2 at P3.
+    expect(rep.broadcast).toMatchObject({ pairsExpected: 11, missing: 2, offlinePairs: 1 });
+    expect(rep.churn).toMatchObject({ stopsSampled: 1, unobservedMaxSeconds: 0.1, unobservedPairs: 0 });
+  });
+});
+
+describe("analyze: the burst's pace against what was set (rehearsal 12-12)", () => {
+  // G4 and G5 the burst, published at 70 000 and 80 000: 10 s first to last.
+  const burst = (plan: Records["plan"]) => {
+    const r = churned();
+    delete r.churn;
+    r.published = r.published.map((p) => (p.gene === "g4" || p.gene === "g5" ? { ...p, round: "burst" } : p));
+    r.plan = plan;
+    return r;
+  };
+
+  it("a burst that took longer than set is marked as fallen behind, with both lengths", () => {
+    // Set: 2 in 2 s from 70 000, one every 1 s. It took 10 s, more than 1 s and one gap.
+    const rep = analyze(burst([{ burst: { announcements: 2, seconds: 2, startAtMs: 70_000 } }]));
+    expect(rep.burst).toMatchObject({ seconds: 10, setAnnouncements: 2, setSeconds: 2, startLateSeconds: 0, behind: true });
+    expect(markdown(rep)).toContain("| Burst: 2 announcements in 10 s (set 2 in 2 s; **fell behind**, started 0 s late), P90 (missing) |");
+  });
+
+  it("a burst on its pace shows the set length beside its own", () => {
+    // Set: 2 in 20 s from 69 500, one every 10 s: first 0.5 s late, 10 s first to last as set.
+    const rep = analyze(burst([{ burst: { announcements: 2, seconds: 20, startAtMs: 69_500 } }]));
+    expect(rep.burst).toMatchObject({ startLateSeconds: 0.5, behind: false });
+    expect(markdown(rep)).toContain("| Burst: 2 announcements in 10 s (set 2 in 20 s), P90 (missing) |");
+  });
+
+  it("a burst that started more than one set gap late fell behind, though its length kept", () => {
+    // Set: 2 in 20 s from 50 000, one every 10 s; it started 20 s late.
+    const rep = analyze(burst([{ burst: { announcements: 2, seconds: 20, startAtMs: 50_000 } }]));
+    expect(rep.burst).toMatchObject({ startLateSeconds: 20, behind: true });
+  });
+
+  it("fewer published than set fell behind", () => {
+    const rep = analyze(burst([{ burst: { announcements: 3, seconds: 30, startAtMs: 70_000 } }]));
+    expect(rep.burst).toMatchObject({ announcements: 2, setAnnouncements: 3, behind: true });
+  });
+
+  it("readResults reads plan.jsonl at the top of the results", () => {
+    const dir = mkdtempSync(join(tmpdir(), "lt-plan-"));
+    try {
+      writeFileSync(join(dir, "plan.jsonl"), JSON.stringify({ burst: { announcements: 100, seconds: 600, startAtMs: 5 } }) + "\n");
+      expect(readResults(dir).plan).toEqual([{ burst: { announcements: 100, seconds: 600, startAtMs: 5 } }]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
